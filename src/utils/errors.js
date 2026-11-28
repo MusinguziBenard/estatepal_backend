@@ -17,6 +17,17 @@ function asyncHandler(fn) {
 }
 
 function errorMiddleware(err, _req, res, _next) {
+  // Body-parser problems: give the app clear, user-presentable messages.
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({
+      message: 'Upload too large. Please choose smaller photos and try again.',
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ message: 'Invalid JSON body', code: 'BAD_JSON' });
+  }
+
   // Postgrest / Supabase errors often have .message and .code but no .status
   const isDb = err && (err.code === 'PGRST301' || /unregistered api key|jwt|api key/i.test(String(err.message || '')));
   const status = err.status || (isDb ? 503 : 500);

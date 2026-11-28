@@ -6,7 +6,7 @@ If you see `Unregistered API key` on `/auth/register`:
 
 1. Dashboard → Project → **Settings → API Keys**
 2. Create a **new Secret key** (`sb_secret_...`) or copy the **legacy service_role** JWT (`eyJ...`)
-3. Set `SUPABASE_SERVICE_ROLE_KEY` in local `.env` **and** on Render
+3. Set `SUPABASE_SERVICE_ROLE_KEY` in local `.env` **and** in your Vercel project's Environment Variables
 4. Verify:
 
 ```bash
@@ -29,7 +29,7 @@ Or run the full `sql/schema.sql` (safe `IF NOT EXISTS` / `ADD COLUMN IF NOT EXIS
 
 ## 3. Email codes not arriving
 
-Render free tier often **blocks SMTP**. Prefer Resend:
+Many hosts restrict SMTP. Prefer an HTTPS email API (Brevo or Resend):
 
 1. https://resend.com → API key
 2. Set `RESEND_API_KEY=re_...` on the server

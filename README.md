@@ -4,10 +4,10 @@ Modular **Node.js + Express** API for the EstatePal land & sugarcane marketplace
 
 - **Database / Auth storage:** Supabase (Postgres)
 - **Media:** Cloudinary
-- **Realtime:** Socket.IO WebSockets
-- **Signals:** in-process event bus → push + WS
+- **Realtime:** Supabase Realtime Broadcast (works on serverless; replaces Socket.IO)
+- **Signals:** in-process event bus → realtime broadcast + push
 - **Push:** Expo Push API
-- **Host:** Render.com ready (`render.yaml`)
+- **Host:** Vercel (see `docs/VERCEL_DEPLOY.md`); also runs on any Node host (`npm start`)
 
 ---
 
@@ -27,11 +27,13 @@ src/
     devices/       push token registry
     users/         /me/* routes
     admin/         full admin controls
-  services/        push, cloudinary, token helpers
-  websocket/       Socket.IO
+  services/        push, realtime, cloudinary, email, diagnostics
+  modules/realtime GET /realtime/config (channels for the app)
+  modules/uploads  POST /uploads/sign (direct-to-Cloudinary uploads)
+  modules/health   /health, /health/deep
   utils/           mappers, money, crypto
-  app.js           Express app
-  server.js        HTTP + WS boot
+  app.js           Express app (default export = app; Vercel entry)
+  server.js        local dev listener (no-op on Vercel)
 sql/schema.sql     Postgres schema
 ```
 
@@ -39,11 +41,11 @@ sql/schema.sql     Postgres schema
 
 | Event | Side effects |
 |--------|----------------|
-| `listing.approved` | Push **all users** with public listing data + WS `listing:published` + seller “live” push |
-| `listing.rejected` | Seller push + WS |
-| `connection.requested` | Seller push + WS |
-| `connection.unlocked` | Buyer push + WS |
-| `payment.proof_submitted` | Admin push + WS |
+| `listing.approved` | Push **all users** with public listing data + realtime `listing:published` + seller “live” push |
+| `listing.rejected` | Seller push + realtime |
+| `connection.requested` | Seller push + realtime |
+| `connection.unlocked` | Buyer push + realtime |
+| `payment.proof_submitted` | Admin push + realtime |
 | `listing.liked` | Seller push |
 
 ---
@@ -64,7 +66,7 @@ Create a free account → Dashboard → copy cloud name, API key, secret.
 
 ```bash
 cp .env.example .env
-# fill SUPABASE_*, CLOUDINARY_*, ADMIN_PHONES
+# fill SUPABASE_*, REALTIME_SECRET, CLOUDINARY_*, ADMIN_PHONES, email key
 ```
 
 `ADMIN_PHONES` = E.164 numbers that become `role=admin` on first OTP login.
@@ -79,12 +81,10 @@ npm run dev
 
 Dev OTP is printed to the console (or set `DEV_OTP=123456`).
 
-### 5. Render.com
+### 5. Vercel
 
-1. New Web Service → connect repo
-2. Or use Blueprint: `render.yaml`
-3. Set env vars from `.env.example`
-4. Health check path: `/health`
+Full walkthrough: **`docs/VERCEL_DEPLOY.md`**. Short version: import the repo, add the
+env vars from `.env.example`, deploy, then open `/health`.
 
 ---
 
@@ -126,16 +126,30 @@ Dev OTP is printed to the console (or set `DEV_OTP=123456`).
 
 ---
 
-## WebSockets
+## Realtime (Supabase Broadcast)
+
+Serverless functions can't hold WebSocket connections, so the API publishes tiny signals
+to Supabase Realtime over HTTPS and the app subscribes directly.
 
 ```
-connect:  wss://YOUR_HOST/socket.io  auth: { token: "<bearer>" }
-rooms:    user:{id}, admin, listing:{id}
-events:   listing:published, listing:status, connection:new,
-          connection:unlocked, payment:verified, payment:proof
+GET /realtime/config   (Bearer)  → { url, anonKey, channels: { public, user, admin? }, events }
+channels: pub (everyone) · usr_<hmac> (this user) · adm_<hmac> (admins) · lst_<listingId>
+events:   listing:published, listing:updated            (public)
+          identity:status, listing:status, connection:new,
+          connection:unlocked, payment:verified         (user)
+          identity:pending, listing:created, payment:proof   (admin)
 ```
 
-Mobile can keep using Expo push + React Query invalidation; WS is optional for instant admin dashboards and live feeds.
+Payloads are signals only (ids/status). The app reacts by re-fetching via the normal
+authenticated API. Drop-in client: `client/realtime.js`.
+
+---
+
+## Image uploads (direct to Cloudinary)
+
+Vercel rejects request bodies over 4.5 MB. Use `POST /uploads/sign` → upload the photo
+straight to Cloudinary → send the returned https URL to the usual endpoints. Client
+helper: `client/uploadImage.js`.
 
 ---
 
@@ -150,7 +164,7 @@ export const MOCK = false;
 In `app.json` → `extra.apiUrl`:
 
 ```json
-"apiUrl": "https://estatepal-api.onrender.com"
+"apiUrl": "https://estatepal-backend.vercel.app"
 ```
 
 ---

@@ -1,24 +1,26 @@
 /**
- * Wire domain events → push notifications + websocket broadcasts.
- * Register once at boot via registerListeners().
+ * Wire domain events → realtime broadcasts (Supabase Realtime) + push notifications.
+ * Registered once per process via registerListeners() (idempotent).
+ *
+ * Order matters for UX: the realtime broadcast goes out FIRST (tiny and fast, so open
+ * apps update instantly), then the slower push-notification fan-out runs.
  */
 const { on, EVENTS } = require('./bus');
 const { notify } = require('../services/push');
 const { tokensForUsers, allTokens, adminUserIds } = require('../services/tokens');
-const { getIo } = require('../websocket/io');
+const { publish } = require('../services/realtime');
 
+/** Fire-and-track realtime broadcast (never throws; kept alive via waitUntil). */
 function broadcast(room, event, data) {
-  try {
-    const io = getIo();
-    if (!io) return;
-    if (room) io.to(room).emit(event, data);
-    else io.emit(event, data);
-  } catch (e) {
-    console.warn('[ws] broadcast failed', e.message);
-  }
+  publish(room, event, data);
 }
 
+let registered = false;
+
 function registerListeners() {
+  if (registered) return;
+  registered = true;
+
   // ── Auth / profile lifecycle ──
   on(EVENTS.USER_SIGNED_UP, async (e) => {
     if (!e.userId) return;
@@ -51,6 +53,7 @@ function registerListeners() {
   });
 
   on(EVENTS.IDENTITY_SUBMITTED, async (e) => {
+    broadcast('admin', 'identity:pending', { userId: e.userId });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -58,29 +61,28 @@ function registerListeners() {
       body: 'A user submitted an ID photo for review.',
       data: { type: 'IDENTITY_PENDING', userId: e.userId },
     });
-    broadcast('admin', 'identity:pending', { userId: e.userId });
   });
 
   on(EVENTS.IDENTITY_VERIFIED, async (e) => {
     if (!e.userId) return;
+    broadcast(`user:${e.userId}`, 'identity:status', { status: 'VERIFIED' });
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
-      title: 'You\'re verified ✅',
+      title: "You're verified ✅",
       body: 'Your identity has been confirmed by our team.',
       data: { type: 'IDENTITY_UPDATED' },
     });
-    broadcast(`user:${e.userId}`, 'identity:status', { status: 'VERIFIED' });
   });
 
   on(EVENTS.IDENTITY_REJECTED, async (e) => {
     if (!e.userId) return;
+    broadcast(`user:${e.userId}`, 'identity:status', { status: 'REJECTED', reason: e.reason });
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
       title: 'Identity verification not approved',
       body: e.reason || 'Please check your ID photo and resubmit.',
       data: { type: 'IDENTITY_UPDATED' },
     });
-    broadcast(`user:${e.userId}`, 'identity:status', { status: 'REJECTED', reason: e.reason });
   });
 
   // ── Listing approved → notify ALL users with public card data ──
@@ -100,7 +102,14 @@ function registerListeners() {
       images: (listing.images || []).slice(0, 1),
     };
 
+    // Realtime first: feeds update instantly for everyone who has the app open.
     broadcast(null, 'listing:published', publicPayload);
+    if (e.sellerId) {
+      broadcast(`user:${e.sellerId}`, 'listing:status', {
+        listingId: listing.id,
+        status: 'PUBLISHED',
+      });
+    }
 
     const tokens = await allTokens();
     await notify(tokens, {
@@ -117,29 +126,35 @@ function registerListeners() {
         body: `"${listing.title}" is now published.`,
         data: { type: 'PAYMENT_VERIFIED', listingId: listing.id },
       });
-      broadcast(`user:${e.sellerId}`, 'listing:status', {
-        listingId: listing.id,
-        status: 'PUBLISHED',
-      });
     }
   });
 
   on(EVENTS.LISTING_REJECTED, async (e) => {
     if (!e.sellerId) return;
+    broadcast(`user:${e.sellerId}`, 'listing:status', {
+      listingId: e.listingId,
+      status: 'REJECTED',
+      reason: e.reason,
+    });
     const tokens = await tokensForUsers([e.sellerId]);
     await notify(tokens, {
       title: 'Listing not approved',
       body: e.reason || 'Please update and resubmit.',
       data: { type: 'LISTING_UPDATED', listingId: e.listingId },
     });
-    broadcast(`user:${e.sellerId}`, 'listing:status', {
-      listingId: e.listingId,
-      status: 'REJECTED',
-      reason: e.reason,
-    });
+  });
+
+  // Admin edited or deleted a listing → tell open apps to refresh it.
+  // Signal only (id + deleted flag): the app re-fetches through the authenticated API.
+  on(EVENTS.LISTING_UPDATED, async (e) => {
+    if (!e.listingId) return;
+    const payload = { listingId: e.listingId, deleted: !!e.deleted };
+    broadcast(null, 'listing:updated', payload);
+    broadcast(`listing:${e.listingId}`, 'listing:updated', payload);
   });
 
   on(EVENTS.LISTING_CREATED, async (e) => {
+    broadcast('admin', 'listing:created', { listingId: e.listing?.id });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -147,10 +162,10 @@ function registerListeners() {
       body: e.listing?.title || 'A seller created a listing',
       data: { type: 'LISTING_UPDATED', listingId: e.listing?.id },
     });
-    broadcast('admin', 'listing:created', { listingId: e.listing?.id });
   });
 
   on(EVENTS.LISTING_PROOF_SUBMITTED, async (e) => {
+    broadcast('admin', 'payment:proof', { kind: 'LISTING', reference: e.reference });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -158,7 +173,6 @@ function registerListeners() {
       body: `Ref ${e.reference}`,
       data: { type: 'PAYMENT_VERIFIED', listingId: e.listingId },
     });
-    broadcast('admin', 'payment:proof', { kind: 'LISTING', reference: e.reference });
   });
 
   on(EVENTS.LISTING_LIKED, async (e) => {
@@ -173,21 +187,21 @@ function registerListeners() {
 
   // ── Connections ──
   on(EVENTS.CONNECTION_REQUESTED, async (e) => {
-    if (e.sellerId) {
-      const tokens = await tokensForUsers([e.sellerId]);
-      await notify(tokens, {
-        title: 'New contact request',
-        body: `Someone wants to unlock "${e.listingTitle || 'your listing'}"`,
-        data: { type: 'CONNECTION_UPDATED', listingId: e.listingId },
-      });
-      broadcast(`user:${e.sellerId}`, 'connection:new', {
-        listingId: e.listingId,
-        connectionId: e.connectionId,
-      });
-    }
+    if (!e.sellerId) return;
+    broadcast(`user:${e.sellerId}`, 'connection:new', {
+      listingId: e.listingId,
+      connectionId: e.connectionId,
+    });
+    const tokens = await tokensForUsers([e.sellerId]);
+    await notify(tokens, {
+      title: 'New contact request',
+      body: `Someone wants to unlock "${e.listingTitle || 'your listing'}"`,
+      data: { type: 'CONNECTION_UPDATED', listingId: e.listingId },
+    });
   });
 
   on(EVENTS.CONNECTION_PROOF_SUBMITTED, async (e) => {
+    broadcast('admin', 'payment:proof', { kind: 'CONNECTION', reference: e.reference });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -195,26 +209,19 @@ function registerListeners() {
       body: `Ref ${e.reference}`,
       data: { type: 'CONNECTION_UPDATED', listingId: e.listingId },
     });
-    broadcast('admin', 'payment:proof', { kind: 'CONNECTION', reference: e.reference });
   });
 
   on(EVENTS.CONNECTION_UNLOCKED, async (e) => {
+    const payload = { listingId: e.listingId, connectionId: e.connectionId };
+    if (e.requesterId) broadcast(`user:${e.requesterId}`, 'connection:unlocked', payload);
+    if (e.sellerId) broadcast(`user:${e.sellerId}`, 'connection:unlocked', payload);
+
     if (e.requesterId) {
       const tokens = await tokensForUsers([e.requesterId]);
       await notify(tokens, {
         title: 'Contact unlocked',
         body: 'You can now reach the seller.',
         data: { type: 'PAYMENT_VERIFIED', listingId: e.listingId },
-      });
-      broadcast(`user:${e.requesterId}`, 'connection:unlocked', {
-        listingId: e.listingId,
-        connectionId: e.connectionId,
-      });
-    }
-    if (e.sellerId) {
-      broadcast(`user:${e.sellerId}`, 'connection:unlocked', {
-        listingId: e.listingId,
-        connectionId: e.connectionId,
       });
     }
   });

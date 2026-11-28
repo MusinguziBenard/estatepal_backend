@@ -1,9 +1,13 @@
 /**
  * Lightweight in-process event bus (signals).
- * Modules emit domain events; listeners handle push, websockets, side-effects.
- * Keeps controllers thin and behaviour easy to extend.
+ * Modules emit domain events; listeners handle push, realtime broadcasts, side-effects.
+ *
+ * Serverless-safe: every listener runs through runInBackground(), so (a) a failing
+ * listener can never crash the request or leave an unhandled rejection, and (b) on
+ * Vercel the invocation is kept alive (waitUntil) until the listener has finished.
  */
 const { EventEmitter } = require('events');
+const { runInBackground } = require('../utils/background');
 
 const bus = new EventEmitter();
 bus.setMaxListeners(50);
@@ -49,13 +53,19 @@ function emit(event, payload = {}) {
   return envelope;
 }
 
+/** Register a listener. The handler may be async; it is tracked and error-isolated. */
 function on(event, handler) {
-  bus.on(event, handler);
-  return () => bus.off(event, handler);
+  const wrapped = (envelope) => {
+    runInBackground(event, () => handler(envelope));
+  };
+  bus.on(event, wrapped);
+  return () => bus.off(event, wrapped);
 }
 
 function once(event, handler) {
-  bus.once(event, handler);
+  bus.once(event, (envelope) => {
+    runInBackground(event, () => handler(envelope));
+  });
 }
 
 module.exports = { bus, EVENTS, emit, on, once };
