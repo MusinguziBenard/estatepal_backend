@@ -21,7 +21,7 @@ const FOLDERS = {
  * Vercel rejects request bodies over 4.5 MB, and phone photos sent as base64 blow past
  * that quickly. Instead the app asks for a short-lived signed upload, sends the photo
  * straight to Cloudinary, then passes the returned https URL to the normal endpoints
- * (which already accept https image URLs). See client/uploadImage.js.
+ * (which already accept https image URLs). The Expo app does this in src/api/upload.ts.
  */
 router.post(
   '/sign',
@@ -37,7 +37,10 @@ router.post(
     }
     const folder = FOLDERS[req.body.purpose];
     const timestamp = Math.round(Date.now() / 1000);
-    const signature = cloudinary.utils.api_sign_request({ folder, timestamp }, apiSecret);
+    // Resize/compress on Cloudinary's side before storing (phone photos are often 3–8 MB).
+    // Every signed param must be sent back unchanged by the app.
+    const transformation = 'c_limit,w_1600,h_1600,q_auto';
+    const signature = cloudinary.utils.api_sign_request({ folder, timestamp, transformation }, apiSecret);
 
     res.json({
       uploadUrl: `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
@@ -45,6 +48,7 @@ router.post(
       apiKey,
       timestamp,
       folder,
+      transformation,
       signature,
     });
   })

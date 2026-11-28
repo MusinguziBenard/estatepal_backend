@@ -141,15 +141,15 @@ events:   listing:published, listing:updated            (public)
 ```
 
 Payloads are signals only (ids/status). The app reacts by re-fetching via the normal
-authenticated API. Drop-in client: `client/realtime.js`.
+authenticated API. The Expo app subscribes in `src/services/realtime.ts`.
 
 ---
 
 ## Image uploads (direct to Cloudinary)
 
 Vercel rejects request bodies over 4.5 MB. Use `POST /uploads/sign` → upload the photo
-straight to Cloudinary → send the returned https URL to the usual endpoints. Client
-helper: `client/uploadImage.js`.
+straight to Cloudinary → send the returned https URL to the usual endpoints. The Expo app
+implements this in `src/api/upload.ts`.
 
 ---
 

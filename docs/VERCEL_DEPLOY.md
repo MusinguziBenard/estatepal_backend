@@ -43,14 +43,10 @@ apply (check the current numbers in your Supabase plan page).
 Private rooms (`usr_…`, `adm_…`) use HMAC-derived channel names that the app only learns from the
 authenticated `GET /realtime/config`. Payloads contain ids/status only.
 
-## 4. Update the mobile app (required before the Play Store build)
+## 4. Mobile app
 
-1. **API URL**: set `extra.apiUrl` in `app.json` to your Vercel URL.
-2. **Realtime**: replace the Socket.IO client with `client/realtime.js` (same event names; see the header comment).
-3. **Photos**: replace base64 uploads with `client/uploadImage.js`, and send the returned https URLs
-   to the existing endpoints (`POST /listings`, `PATCH /me/profile`, `POST /verification`, `/auth/*` avatar).
-   Without this, listings with several photos will be rejected by Vercel (413).
-4. Rebuild the app (EAS) since `apiUrl` is baked into the build.
+The matching Expo app changes (API URL, direct photo uploads, realtime subscription) are in the
+updated app zip delivered with this backend. Run `npm install` there before building (two new deps).
 
 ## Known limits
 
