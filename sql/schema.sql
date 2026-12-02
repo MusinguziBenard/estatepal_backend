@@ -301,4 +301,5 @@ CREATE INDEX IF NOT EXISTS idx_push_log_key_time ON push_log (event_key, created
 
 COMMENT ON TABLE chat_threads IS 'In-app chat after connection unlock. Closes permanently when listing is marked unavailable.';
 COMMENT ON COLUMN listings.unavailable_at IS 'When set, listing leaves public feed and chats close. Only admin can reopen.';
-\n-- end v5
+
+-- end v5
