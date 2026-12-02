@@ -1,0 +1,207 @@
+const { supabase } = require('../../db/supabase');
+const { notFound, forbidden, validation, conflict } = require('../../utils/errors');
+const { emit, EVENTS } = require('../../events/bus');
+
+/**
+ * Ensure a chat thread exists for an UNLOCKED connection.
+ * Creates it lazily on first message or when opening the chat screen.
+ */
+async function ensureThread(connectionId, userId) {
+  const { data: conn } = await supabase
+    .from('connections')
+    .select('*, listings(id, seller_id, status, unavailable_at, title)')
+    .eq('id', connectionId)
+    .maybeSingle();
+  if (!conn) throw notFound('Connection not found');
+  if (conn.status !== 'UNLOCKED') {
+    throw forbidden('Chat is only available after contact is unlocked');
+  }
+
+  const listing = conn.listings;
+  if (!listing) throw notFound('Listing not found');
+  if (listing.unavailable_at || ['SOLD', 'LEASED', 'UNAVAILABLE', 'EXPIRED', 'REJECTED'].includes(listing.status)) {
+    throw conflict('This property is no longer available. Chat is closed.');
+  }
+
+  const isBuyer = conn.requester_id === userId;
+  const isSeller = listing.seller_id === userId;
+  if (!isBuyer && !isSeller) throw forbidden('Not a participant of this connection');
+
+  // Existing open thread?
+  let { data: thread } = await supabase
+    .from('chat_threads')
+    .select('*')
+    .eq('connection_id', connectionId)
+    .maybeSingle();
+
+  if (thread) {
+    if (thread.closed_at) {
+      throw conflict('This chat was closed because the property is no longer available.');
+    }
+    return mapThread(thread, listing.title);
+  }
+
+  // Create
+  const { data: created, error } = await supabase
+    .from('chat_threads')
+    .insert({
+      listing_id: listing.id,
+      connection_id: connectionId,
+      buyer_id: conn.requester_id,
+      seller_id: listing.seller_id,
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  return mapThread(created, listing.title);
+}
+
+function mapThread(row, listingTitle) {
+  return {
+    id: row.id,
+    listingId: row.listing_id,
+    connectionId: row.connection_id,
+    buyerId: row.buyer_id,
+    sellerId: row.seller_id,
+    closedAt: row.closed_at,
+    closedReason: row.closed_reason,
+    lastMessageAt: row.last_message_at,
+    listingTitle: listingTitle || null,
+    createdAt: row.created_at,
+  };
+}
+
+function mapMessage(row) {
+  return {
+    id: row.id,
+    threadId: row.thread_id,
+    senderId: row.sender_id,
+    body: row.body,
+    readAt: row.read_at,
+    createdAt: row.created_at,
+  };
+}
+
+async function listThreads(userId) {
+  const { data, error } = await supabase
+    .from('chat_threads')
+    .select('*, listings(title)')
+    .or(`buyer_id.eq.${userId},seller_id.eq.${userId}`)
+    .order('last_message_at', { ascending: false, nullsFirst: false });
+  if (error) throw error;
+
+  return (data || []).map((t) => mapThread(t, t.listings?.title));
+}
+
+async function getMessages(threadId, userId, { cursor, limit = 50 } = {}) {
+  const { data: thread } = await supabase.from('chat_threads').select('*').eq('id', threadId).maybeSingle();
+  if (!thread) throw notFound('Thread not found');
+  if (thread.buyer_id !== userId && thread.seller_id !== userId) {
+    throw forbidden('Not a participant');
+  }
+
+  let query = supabase
+    .from('chat_messages')
+    .select('*')
+    .eq('thread_id', threadId)
+    .order('created_at', { ascending: false })
+    .limit(Math.min(Number(limit) || 50, 100));
+
+  if (cursor) {
+    query = query.lt('created_at', cursor);
+  }
+
+  const { data, error } = await query;
+  if (error) throw error;
+
+  // Mark incoming as read
+  await supabase
+    .from('chat_messages')
+    .update({ read_at: new Date().toISOString() })
+    .eq('thread_id', threadId)
+    .neq('sender_id', userId)
+    .is('read_at', null);
+
+  const messages = (data || []).map(mapMessage).reverse();
+  return {
+    thread: mapThread(thread),
+    messages,
+    nextCursor: data && data.length ? data[data.length - 1].created_at : null,
+  };
+}
+
+async function sendMessage(threadId, userId, body) {
+  const text = String(body || '').trim();
+  if (!text || text.length > 2000) throw validation('Message must be 1–2000 characters');
+
+  const { data: thread } = await supabase
+    .from('chat_threads')
+    .select('*, listings(title, unavailable_at, status)')
+    .eq('id', threadId)
+    .maybeSingle();
+  if (!thread) throw notFound('Thread not found');
+  if (thread.buyer_id !== userId && thread.seller_id !== userId) {
+    throw forbidden('Not a participant');
+  }
+  if (thread.closed_at) {
+    throw conflict('This chat is closed. The property is no longer available.');
+  }
+  const listing = thread.listings;
+  if (listing?.unavailable_at || ['SOLD', 'LEASED', 'UNAVAILABLE'].includes(listing?.status)) {
+    // Defensive close
+    await supabase
+      .from('chat_threads')
+      .update({ closed_at: new Date().toISOString(), closed_reason: 'LISTING_UNAVAILABLE' })
+      .eq('id', threadId);
+    throw conflict('This property is no longer available. Chat is closed.');
+  }
+
+  const { data: msg, error } = await supabase
+    .from('chat_messages')
+    .insert({
+      thread_id: threadId,
+      sender_id: userId,
+      body: text,
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  await supabase
+    .from('chat_threads')
+    .update({ last_message_at: msg.created_at })
+    .eq('id', threadId);
+
+  const recipientId = thread.buyer_id === userId ? thread.seller_id : thread.buyer_id;
+
+  // Resolve sender name for push
+  const { data: sender } = await supabase.from('users').select('name').eq('id', userId).maybeSingle();
+
+  emit(EVENTS.CHAT_MESSAGE, {
+    threadId,
+    listingId: thread.listing_id,
+    connectionId: thread.connection_id,
+    senderId: userId,
+    senderName: sender?.name || 'User',
+    recipientId,
+    body: text,
+  });
+
+  return mapMessage(msg);
+}
+
+/**
+ * Open chat by connection id (convenience for frontend after unlock).
+ */
+async function openByConnection(connectionId, userId) {
+  return ensureThread(connectionId, userId);
+}
+
+module.exports = {
+  ensureThread,
+  listThreads,
+  getMessages,
+  sendMessage,
+  openByConnection,
+};

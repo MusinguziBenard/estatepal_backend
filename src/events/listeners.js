@@ -1,18 +1,53 @@
 /**
- * Wire domain events → realtime broadcasts (Supabase Realtime) + push notifications.
+ * Wire domain events → realtime broadcasts + push notifications.
  * Registered once per process via registerListeners() (idempotent).
  *
- * Order matters for UX: the realtime broadcast goes out FIRST (tiny and fast, so open
- * apps update instantly), then the slower push-notification fan-out runs.
+ * Push is the primary marketing & engagement channel.
+ * Copy deliberately avoids payment language ("admin verify", "verification", etc.).
+ * Broadcasts go to ALL opted-in users for high-visibility events (new listings).
  */
 const { on, EVENTS } = require('./bus');
 const { notify } = require('../services/push');
 const { tokensForUsers, allTokens, adminUserIds } = require('../services/tokens');
 const { publish } = require('../services/realtime');
+const { supabase } = require('../db/supabase');
 
-/** Fire-and-track realtime broadcast (never throws; kept alive via waitUntil). */
 function broadcast(room, event, data) {
   publish(room, event, data);
+}
+
+/** Best-effort dedupe: skip if same event_key was pushed in the last `minutes`. */
+async function recentlyPushed(eventKey, minutes = 30) {
+  try {
+    const since = new Date(Date.now() - minutes * 60 * 1000).toISOString();
+    const { data } = await supabase
+      .from('push_log')
+      .select('id')
+      .eq('event_key', eventKey)
+      .gte('created_at', since)
+      .limit(1);
+    return (data || []).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function logPush(eventKey, userId = null) {
+  try {
+    await supabase.from('push_log').insert({ event_key: eventKey, user_id: userId });
+  } catch {
+    /* ignore */
+  }
+}
+
+function categoryLabel(cat) {
+  if (cat === 'SUGARCANE_PLANTATION') return 'sugarcane plantation';
+  if (cat === 'LAND') return 'land';
+  return 'property';
+}
+
+function shortDistrict(d) {
+  return d ? String(d).trim() : 'Uganda';
 }
 
 let registered = false;
@@ -27,7 +62,7 @@ function registerListeners() {
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
       title: `Welcome to EstatePal${e.name ? ', ' + e.name.split(' ')[0] : ''} 👋`,
-      body: 'Browse land and sugarcane listings, or list your own in minutes.',
+      body: 'Browse land & sugarcane listings, or list your own in minutes.',
       data: { type: 'WELCOME' },
     });
   });
@@ -68,100 +103,54 @@ function registerListeners() {
     broadcast(`user:${e.userId}`, 'identity:status', { status: 'VERIFIED' });
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
-      title: "You're verified ✅",
-      body: 'Your identity has been confirmed by our team.',
-      data: { type: 'IDENTITY_UPDATED' },
+      title: 'Identity verified ✅',
+      body: 'You can now list properties and unlock seller contacts.',
+      data: { type: 'IDENTITY_VERIFIED' },
     });
   });
 
   on(EVENTS.IDENTITY_REJECTED, async (e) => {
     if (!e.userId) return;
-    broadcast(`user:${e.userId}`, 'identity:status', { status: 'REJECTED', reason: e.reason });
+    broadcast(`user:${e.userId}`, 'identity:status', { status: 'REJECTED' });
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
-      title: 'Identity verification not approved',
-      body: e.reason || 'Please check your ID photo and resubmit.',
-      data: { type: 'IDENTITY_UPDATED' },
+      title: 'Identity verification update',
+      body: e.reason || 'Please re-submit a clearer ID photo.',
+      data: { type: 'IDENTITY_REJECTED' },
     });
   });
 
-  // ── Listing approved → notify ALL users with public card data ──
-  on(EVENTS.LISTING_APPROVED, async (e) => {
-    const listing = e.listing;
-    if (!listing) return;
+  // ── Listings — MASSIVE engagement pushes ──
 
-    const publicPayload = {
-      type: 'LISTING_UPDATED',
-      listingId: listing.id,
-      title: listing.title,
-      district: listing.district,
-      category: listing.category,
-      transactionType: listing.transactionType,
-      advertisedValueUGX: listing.advertisedValueUGX,
-      acreage: listing.acreage,
-      images: (listing.images || []).slice(0, 1),
-    };
-
-    // Realtime first: feeds update instantly for everyone who has the app open.
-    broadcast(null, 'listing:published', publicPayload);
-    if (e.sellerId) {
-      broadcast(`user:${e.sellerId}`, 'listing:status', {
-        listingId: listing.id,
-        status: 'PUBLISHED',
-      });
-    }
-
-    const tokens = await allTokens();
-    await notify(tokens, {
-      title: 'New listing on EstatePal',
-      body: `${listing.title} · ${listing.district}`,
-      data: publicPayload,
-    });
-
-    // Seller confirmation
-    if (e.sellerId) {
-      const sellerTokens = await tokensForUsers([e.sellerId]);
-      await notify(sellerTokens, {
-        title: 'Your listing is live 🎉',
-        body: `"${listing.title}" is now published.`,
-        data: { type: 'PAYMENT_VERIFIED', listingId: listing.id },
-      });
-    }
-  });
-
-  on(EVENTS.LISTING_REJECTED, async (e) => {
-    if (!e.sellerId) return;
-    broadcast(`user:${e.sellerId}`, 'listing:status', {
-      listingId: e.listingId,
-      status: 'REJECTED',
-      reason: e.reason,
-    });
-    const tokens = await tokensForUsers([e.sellerId]);
-    await notify(tokens, {
-      title: 'Listing not approved',
-      body: e.reason || 'Please update and resubmit.',
-      data: { type: 'LISTING_UPDATED', listingId: e.listingId },
-    });
-  });
-
-  // Admin edited or deleted a listing → tell open apps to refresh it.
-  // Signal only (id + deleted flag): the app re-fetches through the authenticated API.
-  on(EVENTS.LISTING_UPDATED, async (e) => {
-    if (!e.listingId) return;
-    const payload = { listingId: e.listingId, deleted: !!e.deleted };
-    broadcast(null, 'listing:updated', payload);
-    broadcast(`listing:${e.listingId}`, 'listing:updated', payload);
-  });
-
+  // New listing created (still awaiting verification) → tell everyone to get ready
   on(EVENTS.LISTING_CREATED, async (e) => {
-    broadcast('admin', 'listing:created', { listingId: e.listing?.id });
-    const admins = await adminUserIds();
-    const tokens = await tokensForUsers(admins);
-    await notify(tokens, {
-      title: 'New listing pending payment',
-      body: e.listing?.title || 'A seller created a listing',
-      data: { type: 'LISTING_UPDATED', listingId: e.listing?.id },
-    });
+    const listing = e.listing || {};
+    const cat = categoryLabel(listing.category);
+    const district = shortDistrict(listing.district);
+    const key = `listing.created:${listing.id || e.listingId}`;
+
+    // Notify seller
+    if (e.sellerId) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Listing received',
+        body: 'Your property is being prepared. Complete verification with admin to go live.',
+        data: { type: 'LISTING_CREATED', listingId: listing.id || e.listingId },
+      });
+    }
+
+    // Broadcast to ALL users — teaser so they stay engaged
+    if (!(await recentlyPushed(key, 5))) {
+      const all = await allTokens();
+      await notify(all, {
+        title: `New ${cat} coming soon 📍 ${district}`,
+        body: 'A property is under review. Stay ready — it may appear on the feed shortly.',
+        data: { type: 'LISTING_TEASER', listingId: listing.id || e.listingId, district },
+      });
+      await logPush(key);
+    }
+
+    broadcast('public', 'listing:created', { listingId: listing.id || e.listingId, district });
   });
 
   on(EVENTS.LISTING_PROOF_SUBMITTED, async (e) => {
@@ -169,19 +158,181 @@ function registerListeners() {
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
-      title: 'Listing payment proof',
-      body: `Ref ${e.reference}`,
-      data: { type: 'PAYMENT_VERIFIED', listingId: e.listingId },
+      title: 'Listing verification pending',
+      body: `Ref ${e.reference || ''} — review needed.`,
+      data: { type: 'LISTING_PROOF', listingId: e.listingId },
+    });
+
+    // Optional: soft public teaser again
+    if (e.listingId) {
+      const key = `listing.proof:${e.listingId}`;
+      if (!(await recentlyPushed(key, 60))) {
+        const all = await allTokens();
+        await notify(all, {
+          title: 'Property verification in progress',
+          body: 'Another listing is being reviewed by admin. Keep watching the feed.',
+          data: { type: 'LISTING_TEASER', listingId: e.listingId },
+        });
+        await logPush(key);
+      }
+    }
+  });
+
+  on(EVENTS.LISTING_UNDER_REVIEW, async (e) => {
+    const listing = e.listing || {};
+    const cat = categoryLabel(listing.category);
+    const district = shortDistrict(listing.district);
+    const all = await allTokens();
+    await notify(all, {
+      title: `${cat} under review · ${district}`,
+      body: 'Admin is verifying this property. It could go live any moment — stay tuned.',
+      data: { type: 'LISTING_UNDER_REVIEW', listingId: listing.id || e.listingId, district },
+    });
+    broadcast('public', 'listing:under_review', { listingId: listing.id || e.listingId });
+  });
+
+  // Published → big fan-out to everyone
+  on(EVENTS.LISTING_APPROVED, async (e) => {
+    const listing = e.listing || {};
+    const cat = categoryLabel(listing.category);
+    const district = shortDistrict(listing.district);
+    const title = listing.title ? String(listing.title).slice(0, 40) : cat;
+
+    // Seller
+    if (e.sellerId) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Your listing is live 🎉',
+        body: `"${title}" is now visible to buyers across Uganda.`,
+        data: { type: 'LISTING_PUBLISHED', listingId: listing.id || e.listingId },
+      });
+    }
+
+    // EVERYONE
+    const all = await allTokens();
+    await notify(all, {
+      title: `New ${cat} available · ${district}`,
+      body: `${title} — open EstatePal to view details & connect with the owner.`,
+      data: {
+        type: 'LISTING_PUBLISHED',
+        listingId: listing.id || e.listingId,
+        district,
+        category: listing.category,
+      },
+    });
+
+    broadcast('public', 'listing:published', {
+      listingId: listing.id || e.listingId,
+      district,
+      category: listing.category,
     });
   });
 
-  on(EVENTS.LISTING_LIKED, async (e) => {
-    if (!e.sellerId || e.sellerId === e.userId) return;
+  on(EVENTS.LISTING_REJECTED, async (e) => {
+    if (!e.sellerId) return;
     const tokens = await tokensForUsers([e.sellerId]);
     await notify(tokens, {
-      title: 'Someone saved your listing',
-      body: e.title || 'A buyer liked your property',
-      data: { type: 'LISTING_UPDATED', listingId: e.listingId },
+      title: 'Listing needs attention',
+      body: e.reason || 'Admin could not verify this listing. Please update details and resubmit.',
+      data: { type: 'LISTING_REJECTED', listingId: e.listingId },
+    });
+  });
+
+  on(EVENTS.LISTING_UPDATED, async (e) => {
+    if (e.sellerId && e.byOwner) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Listing updated',
+        body: 'Your changes were saved.',
+        data: { type: 'LISTING_UPDATED', listingId: e.listingId },
+      });
+    }
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
+  });
+
+  // Seller engagement: likes
+  on(EVENTS.LISTING_LIKED, async (e) => {
+    if (!e.sellerId || e.sellerId === e.userId) return;
+    const key = `listing.liked:${e.listingId}:${e.userId}`;
+    if (await recentlyPushed(key, 120)) return;
+
+    const tokens = await tokensForUsers([e.sellerId]);
+    await notify(tokens, {
+      title: 'Someone saved your listing ❤️',
+      body: e.title ? `"${String(e.title).slice(0, 36)}" was liked` : 'A buyer liked your property',
+      data: { type: 'LISTING_LIKED', listingId: e.listingId },
+    });
+    await logPush(key, e.sellerId);
+  });
+
+  // Seller engagement: views (throttled heavily)
+  on(EVENTS.LISTING_VIEWED, async (e) => {
+    if (!e.sellerId || e.sellerId === e.userId) return;
+    const key = `listing.viewed:${e.listingId}:${e.userId}`;
+    if (await recentlyPushed(key, 180)) return; // once per 3h per viewer
+
+    const tokens = await tokensForUsers([e.sellerId]);
+    await notify(tokens, {
+      title: 'Someone is viewing your property 👀',
+      body: e.title ? `"${String(e.title).slice(0, 36)}" just got a view` : 'A buyer opened your listing',
+      data: { type: 'LISTING_VIEWED', listingId: e.listingId },
+    });
+    await logPush(key, e.sellerId);
+  });
+
+  // Soft "I'm interested"
+  on(EVENTS.LISTING_INTERESTED, async (e) => {
+    if (!e.sellerId || e.sellerId === e.userId) return;
+    const key = `listing.interested:${e.listingId}:${e.userId}`;
+    if (await recentlyPushed(key, 720)) return;
+
+    const tokens = await tokensForUsers([e.sellerId]);
+    await notify(tokens, {
+      title: 'Buyer interest 🔥',
+      body: e.title
+        ? `Someone is interested in "${String(e.title).slice(0, 32)}"`
+        : 'A buyer marked interest in your property',
+      data: { type: 'LISTING_INTERESTED', listingId: e.listingId },
+    });
+    await logPush(key, e.sellerId);
+
+    // Occasional public social proof (very light)
+    const publicKey = `listing.interested.public:${e.listingId}`;
+    if (!(await recentlyPushed(publicKey, 360))) {
+      const all = await allTokens();
+      await notify(all, {
+        title: 'Buyers are active right now',
+        body: 'Someone just showed interest in a live listing. Open the app to explore.',
+        data: { type: 'SOCIAL_PROOF', listingId: e.listingId },
+      });
+      await logPush(publicKey);
+    }
+  });
+
+  on(EVENTS.LISTING_MARKED_UNAVAILABLE, async (e) => {
+    broadcast('public', 'listing:unavailable', { listingId: e.listingId });
+    if (e.sellerId) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Listing marked unavailable',
+        body: 'It has been removed from the public feed. Chats for this item are now closed.',
+        data: { type: 'LISTING_UNAVAILABLE', listingId: e.listingId },
+      });
+    }
+  });
+
+  // Periodic-style reminder (emitted by admin job or manual trigger)
+  on(EVENTS.LISTING_REMINDER, async (e) => {
+    const listing = e.listing || {};
+    const cat = categoryLabel(listing.category);
+    const district = shortDistrict(listing.district);
+    const all = await allTokens();
+    await notify(all, {
+      title: `Still available · ${cat} in ${district}`,
+      body: listing.title
+        ? `"${String(listing.title).slice(0, 40)}" is still on the market`
+        : 'A verified property is still available. Check it before it goes.',
+      data: { type: 'LISTING_REMINDER', listingId: listing.id || e.listingId },
     });
   });
 
@@ -195,8 +346,10 @@ function registerListeners() {
     const tokens = await tokensForUsers([e.sellerId]);
     await notify(tokens, {
       title: 'New contact request',
-      body: `Someone wants to unlock "${e.listingTitle || 'your listing'}"`,
-      data: { type: 'CONNECTION_UPDATED', listingId: e.listingId },
+      body: e.listingTitle
+        ? `Someone wants to reach you about "${String(e.listingTitle).slice(0, 30)}"`
+        : 'A buyer wants to unlock your contact',
+      data: { type: 'CONNECTION_REQUESTED', listingId: e.listingId },
     });
   });
 
@@ -205,9 +358,9 @@ function registerListeners() {
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
-      title: 'Connection payment proof',
-      body: `Ref ${e.reference}`,
-      data: { type: 'CONNECTION_UPDATED', listingId: e.listingId },
+      title: 'Contact verification pending',
+      body: `Ref ${e.reference || ''} — review needed.`,
+      data: { type: 'CONNECTION_PROOF', listingId: e.listingId },
     });
   });
 
@@ -219,37 +372,99 @@ function registerListeners() {
     if (e.requesterId) {
       const tokens = await tokensForUsers([e.requesterId]);
       await notify(tokens, {
-        title: 'Contact unlocked',
-        body: 'You can now reach the seller.',
-        data: { type: 'PAYMENT_VERIFIED', listingId: e.listingId },
+        title: 'Contact unlocked ✅',
+        body: 'You can now chat with the seller inside the app.',
+        data: { type: 'CONNECTION_UNLOCKED', listingId: e.listingId, connectionId: e.connectionId },
+      });
+    }
+    if (e.sellerId) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Buyer can now reach you',
+        body: 'A verified buyer unlocked your contact. You can chat inside the app.',
+        data: { type: 'CONNECTION_UNLOCKED', listingId: e.listingId, connectionId: e.connectionId },
       });
     }
   });
 
+  on(EVENTS.CONNECTION_REJECTED, async (e) => {
+    if (!e.requesterId) return;
+    const tokens = await tokensForUsers([e.requesterId]);
+    await notify(tokens, {
+      title: 'Contact request update',
+      body: e.note || 'Admin could not complete verification for this request.',
+      data: { type: 'CONNECTION_REJECTED', listingId: e.listingId },
+    });
+  });
+
+  // ── Chat ──
+  on(EVENTS.CHAT_MESSAGE, async (e) => {
+    if (!e.recipientId || !e.threadId) return;
+    const tokens = await tokensForUsers([e.recipientId]);
+    const preview = e.body ? String(e.body).slice(0, 60) : 'New message';
+    await notify(tokens, {
+      title: e.senderName ? `${e.senderName}` : 'New message',
+      body: preview,
+      data: {
+        type: 'CHAT_MESSAGE',
+        threadId: e.threadId,
+        listingId: e.listingId,
+        connectionId: e.connectionId,
+      },
+    });
+    broadcast(`user:${e.recipientId}`, 'chat:message', {
+      threadId: e.threadId,
+      listingId: e.listingId,
+    });
+  });
+
+  on(EVENTS.CHAT_THREAD_CLOSED, async (e) => {
+    const ids = [e.buyerId, e.sellerId].filter(Boolean);
+    if (!ids.length) return;
+    const tokens = await tokensForUsers(ids);
+    await notify(tokens, {
+      title: 'Chat closed',
+      body: 'This property is no longer available. The conversation has ended.',
+      data: { type: 'CHAT_CLOSED', threadId: e.threadId, listingId: e.listingId },
+    });
+  });
+
+  // ── Payments (wording: verification, not money) ──
   on(EVENTS.PAYMENT_VERIFIED, async (e) => {
     broadcast(e.userId ? `user:${e.userId}` : null, 'payment:verified', {
       reference: e.reference,
       kind: e.kind,
       listingId: e.listingId,
     });
+    if (e.userId) {
+      const tokens = await tokensForUsers([e.userId]);
+      await notify(tokens, {
+        title: 'Verification complete ✅',
+        body:
+          e.kind === 'CONNECTION'
+            ? 'You can now chat with the seller inside the app.'
+            : 'Your listing can proceed. Thank you.',
+        data: { type: 'PAYMENT_VERIFIED', listingId: e.listingId, kind: e.kind },
+      });
+    }
   });
 
   on(EVENTS.PAYMENT_REJECTED, async (e) => {
     if (!e.userId) return;
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
-      title: 'Payment not verified',
-      body: e.note || 'Please check your transaction ID and resubmit.',
-      data: { type: 'PAYMENT_VERIFIED', listingId: e.listingId },
+      title: 'Verification needs attention',
+      body: e.note || 'Please check the details and resubmit for admin review.',
+      data: { type: 'PAYMENT_REJECTED', listingId: e.listingId },
     });
   });
 
   // Wildcard debug in development
   if (process.env.NODE_ENV !== 'production') {
-    on('*', (e) => console.log(`[event] ${e.event}`, e.listingId || e.reference || ''));
+    on('*', (e) => console.log(`[event] ${e.event}`, e.listingId || e.reference || e.threadId || ''));
   }
 
-  console.log('[events] listeners registered');
+  console.log('[events] listeners registered (v5 engagement + massive push)');
 }
 
 module.exports = { registerListeners };

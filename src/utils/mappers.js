@@ -74,7 +74,22 @@ function mapListing(row, opts = {}) {
     liked: !!opts.liked,
     requestsCount: row.requests_count ?? 0,
     views: row.views_count ?? undefined,
+    interests: row.interests_count ?? 0,
+    unavailableAt: row.unavailable_at || undefined,
+    unavailableReason: row.unavailable_reason || undefined,
+    publishedAt: row.published_at || undefined,
+    createdAt: row.created_at || undefined,
+    canOwnerEdit: false, // computed by caller if needed
+    isOwner: !!opts.isOwner,
   };
+
+  // Owner edit window: 2 hours from created_at
+  if (opts.isOwner && row.created_at && !row.unavailable_at) {
+    const created = new Date(row.created_at).getTime();
+    const windowMs = 2 * 60 * 60 * 1000;
+    listing.canOwnerEdit = Date.now() - created <= windowMs &&
+      !['REJECTED', 'EXPIRED', 'SOLD', 'LEASED', 'UNAVAILABLE'].includes(row.status);
+  }
 
   if (isUnlocked && row.contact_phone) {
     listing.contact = {

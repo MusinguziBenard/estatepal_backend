@@ -32,4 +32,21 @@ router.get(
   })
 );
 
+
+/** GET /health/app-config — public non-sensitive config for the mobile app */
+router.get('/app-config', (_req, res) => {
+  const config = require('../../config');
+  res.json({
+    support: config.support,
+    ownerEditWindowHours: config.ownerEditWindowHours || 2,
+    listingExpiryDays: config.listingExpiryDays,
+    // Soft labels (no payment language for store review)
+    labels: {
+      verifyWithAdmin: 'Verify with admin',
+      adminVerify: 'Admin verify',
+      contactUnlocked: 'Contact unlocked — chat inside the app',
+    },
+  });
+});
+
 module.exports = router;

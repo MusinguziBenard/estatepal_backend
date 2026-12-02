@@ -10,7 +10,7 @@ const { EventEmitter } = require('events');
 const { runInBackground } = require('../utils/background');
 
 const bus = new EventEmitter();
-bus.setMaxListeners(50);
+bus.setMaxListeners(80);
 
 const EVENTS = {
   // Auth
@@ -25,17 +25,25 @@ const EVENTS = {
   // Listings
   LISTING_CREATED: 'listing.created',
   LISTING_PROOF_SUBMITTED: 'listing.proof_submitted',
+  LISTING_UNDER_REVIEW: 'listing.under_review',
   LISTING_APPROVED: 'listing.approved',
   LISTING_REJECTED: 'listing.rejected',
   LISTING_UPDATED: 'listing.updated',
   LISTING_LIKED: 'listing.liked',
   LISTING_VIEWED: 'listing.viewed',
+  LISTING_INTERESTED: 'listing.interested',
+  LISTING_MARKED_UNAVAILABLE: 'listing.marked_unavailable',
+  LISTING_REMINDER: 'listing.reminder',
 
   // Connections
   CONNECTION_REQUESTED: 'connection.requested',
   CONNECTION_PROOF_SUBMITTED: 'connection.proof_submitted',
   CONNECTION_UNLOCKED: 'connection.unlocked',
   CONNECTION_REJECTED: 'connection.rejected',
+
+  // Chat
+  CHAT_MESSAGE: 'chat.message',
+  CHAT_THREAD_CLOSED: 'chat.thread_closed',
 
   // Payments
   PAYMENT_PROOF_SUBMITTED: 'payment.proof_submitted',

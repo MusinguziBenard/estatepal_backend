@@ -24,6 +24,24 @@ router.get(
 );
 
 router.get(
+  '/mine',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const items = await listings.mine(req.user.id);
+    res.json(items);
+  })
+);
+
+router.get(
+  '/saved',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const items = await listings.saved(req.user.id);
+    res.json(items);
+  })
+);
+
+router.get(
   '/:id/similar',
   optionalAuth,
   asyncHandler(async (req, res) => {
@@ -46,6 +64,71 @@ router.post(
   requireAuth,
   asyncHandler(async (req, res) => {
     const item = await listings.toggleLike(req.params.id, req.user.id);
+    res.json(item);
+  })
+);
+
+router.post(
+  '/:id/interest',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const item = await listings.expressInterest(req.params.id, req.user.id);
+    res.json(item);
+  })
+);
+
+/** Owner marks sold / leased / unavailable — removes from feed permanently (for owner) */
+router.post(
+  '/:id/mark-unavailable',
+  requireAuth,
+  validate(
+    z.object({
+      reason: z.enum(['SOLD', 'LEASED', 'OTHER']).default('SOLD'),
+    })
+  ),
+  asyncHandler(async (req, res) => {
+    const item = await listings.markUnavailable(req.params.id, req.user.id, req.body);
+    res.json(item);
+  })
+);
+
+/** Owner edit within 2 hours of posting */
+router.patch(
+  '/:id',
+  requireAuth,
+  validate(
+    z
+      .object({
+        title: z.string().min(3).optional(),
+        description: z.string().max(4000).nullable().optional(),
+        acreage: z.number().positive().or(z.string()).optional(),
+        unitPrice: z.number().positive().or(z.string()).optional(),
+        leaseYears: z.number().nullable().or(z.string()).optional(),
+        caneAgeMonths: z.number().nullable().or(z.string()).optional(),
+        harvests: z.number().nullable().or(z.string()).optional(),
+        district: z.string().min(1).optional(),
+        subcounty: z.string().min(1).optional(),
+        customLocation: z.string().nullable().optional(),
+        gps: z
+          .object({
+            latitude: z.number().optional(),
+            longitude: z.number().optional(),
+          })
+          .optional(),
+        phone: z.string().min(10).optional(),
+        whatsapp: z.string().optional(),
+        images: z.array(z.string()).min(1).max(5).optional(),
+      })
+      .partial()
+  ),
+  asyncHandler(async (req, res) => {
+    const body = { ...req.body };
+    if (body.acreage != null) body.acreage = Number(body.acreage);
+    if (body.unitPrice != null) body.unitPrice = Number(body.unitPrice);
+    if (body.leaseYears != null) body.leaseYears = Number(body.leaseYears);
+    if (body.caneAgeMonths != null) body.caneAgeMonths = Number(body.caneAgeMonths);
+    if (body.harvests != null) body.harvests = Number(body.harvests);
+    const item = await listings.ownerUpdate(req.params.id, req.user.id, body);
     res.json(item);
   })
 );

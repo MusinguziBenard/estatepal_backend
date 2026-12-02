@@ -159,4 +159,28 @@ router.post(
   })
 );
 
+
+// Engagement: push "still available" reminders to all users
+router.post(
+  '/listings/remind',
+  asyncHandler(async (req, res) => {
+    res.json(await admin.sendListingReminder(req.body?.listingId || null, req.user.id));
+  })
+);
+
+router.post(
+  '/listings/:id/remind',
+  asyncHandler(async (req, res) => {
+    res.json(await admin.sendListingReminder(req.params.id, req.user.id));
+  })
+);
+
+// Admin can reopen a listing that owner marked unavailable
+router.post(
+  '/listings/:id/reopen',
+  asyncHandler(async (req, res) => {
+    res.json(await admin.reopenListing(req.params.id, req.user.id));
+  })
+);
+
 module.exports = router;

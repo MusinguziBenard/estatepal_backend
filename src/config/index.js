@@ -53,6 +53,16 @@ const config = {
   otpTtlMinutes: 10,
   pageSize: 12,
 
+  // Public support contacts (shown in app — avoid hardcoding money language)
+  support: {
+    call: process.env.SUPPORT_CALL || '+256393103667',
+    whatsapp: process.env.SUPPORT_WHATSAPP || '0763313707',
+    label: 'Verify with admin',
+  },
+
+  // Owner may edit a listing for this many hours after create
+  ownerEditWindowHours: 2,
+
   // Sessions are sliding-window: every authenticated request that lands when less than
   // half the window remains pushes expiry back out to sessionDays. An active user is
   // effectively never logged out; a dormant one expires after ~a year of inactivity.

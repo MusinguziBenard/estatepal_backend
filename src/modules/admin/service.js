@@ -378,6 +378,69 @@ async function updateListing(listingId, adminId, body = {}) {
   };
 }
 
+
+/**
+ * Admin: send engagement reminder push for published listing(s).
+ * Marketing / re-engagement — "still available".
+ */
+async function sendListingReminder(listingId, adminId) {
+  let query = supabase
+    .from('listings')
+    .select('*')
+    .eq('status', 'PUBLISHED')
+    .is('unavailable_at', null);
+
+  if (listingId) {
+    query = query.eq('id', listingId);
+  } else {
+    query = query.order('published_at', { ascending: false }).limit(20);
+  }
+
+  const { data, error } = await query;
+  if (error) throw error;
+  if (!data || !data.length) throw notFound('No published listings found');
+
+  for (const row of data) {
+    emit(EVENTS.LISTING_REMINDER, {
+      listing: mapListing(row, { isUnlocked: true }),
+      listingId: row.id,
+      adminId,
+    });
+  }
+
+  await logAction(adminId, 'LISTING_REMINDER', 'listing', listingId || 'batch', {
+    count: data.length,
+  });
+
+  return { ok: true, sent: data.length };
+}
+
+/**
+ * Admin only: reopen a listing that was marked unavailable.
+ */
+async function reopenListing(listingId, adminId) {
+  const { data: listing } = await supabase.from('listings').select('*').eq('id', listingId).maybeSingle();
+  if (!listing) throw notFound('Listing not found');
+  if (!listing.unavailable_at) throw conflict('Listing is not marked unavailable');
+
+  const { data: updated, error } = await supabase
+    .from('listings')
+    .update({
+      status: 'PUBLISHED',
+      unavailable_at: null,
+      unavailable_reason: null,
+      unavailable_by: null,
+      published_at: listing.published_at || new Date().toISOString(),
+    })
+    .eq('id', listingId)
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  await logAction(adminId, 'LISTING_REOPEN', 'listing', listingId, {});
+  return mapListing(updated, { isUnlocked: true, isOwner: true });
+}
+
 module.exports = {
   dashboard,
   listPendingProofs,
@@ -392,4 +455,6 @@ module.exports = {
   setUserRole,
   setIdentityStatus,
   logAction,
+  sendListingReminder,
+  reopenListing,
 };
