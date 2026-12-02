@@ -183,4 +183,28 @@ router.post(
   })
 );
 
+// Contact / connection requests (visible even before payment proof)
+router.get(
+  '/connections',
+  asyncHandler(async (req, res) => {
+    res.json(await admin.listConnections({ status: req.query.status }));
+  })
+);
+
+router.post(
+  '/connections/:id/unlock',
+  validate(z.object({ note: z.string().optional() }).partial()),
+  asyncHandler(async (req, res) => {
+    res.json(await admin.unlockConnection(req.params.id, req.user.id, req.body || {}));
+  })
+);
+
+router.post(
+  '/connections/:id/reject',
+  validate(z.object({ reason: z.string().optional() }).partial()),
+  asyncHandler(async (req, res) => {
+    res.json(await admin.rejectConnection(req.params.id, req.user.id, req.body || {}));
+  })
+);
+
 module.exports = router;

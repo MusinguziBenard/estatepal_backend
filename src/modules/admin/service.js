@@ -441,6 +441,138 @@ async function reopenListing(listingId, adminId) {
   return mapListing(updated, { isUnlocked: true, isOwner: true });
 }
 
+/**
+ * All contact/connection requests so admin can see them even before a proof exists.
+ */
+async function listConnections({ status, limit = 100 } = {}) {
+  let q = supabase
+    .from('connections')
+    .select(
+      '*, listings:listing_id(id, title, district, status, reference), requester:requester_id(id, name, phone), seller:seller_id(id, name, phone)'
+    )
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (status) q = q.eq('status', status);
+  const { data, error } = await q;
+  if (error) throw error;
+
+  const rows = data || [];
+  // Attach pending proof if any (CONNECTION kind)
+  const ids = rows.map((r) => r.id);
+  let proofsByConn = {};
+  if (ids.length) {
+    const { data: proofs } = await supabase
+      .from('payment_proofs')
+      .select('id, connection_id, status, reference_code, created_at, amount_ugx')
+      .in('connection_id', ids)
+      .order('created_at', { ascending: false });
+    for (const p of proofs || []) {
+      if (!proofsByConn[p.connection_id]) proofsByConn[p.connection_id] = p;
+    }
+  }
+
+  return rows.map((r) => ({
+    id: r.id,
+    listingId: r.listing_id,
+    listingTitle: r.listings?.title || '',
+    listingDistrict: r.listings?.district || '',
+    listingStatus: r.listings?.status || '',
+    listingReference: r.listings?.reference || r.reference || '',
+    status: r.status,
+    feeUGX: r.fee_ugx != null ? Number(r.fee_ugx) : undefined,
+    reference: r.reference || undefined,
+    requester: r.requester
+      ? { id: r.requester.id, name: r.requester.name, phone: r.requester.phone }
+      : null,
+    seller: r.seller ? { id: r.seller.id, name: r.seller.name, phone: r.seller.phone } : null,
+    pendingProof: proofsByConn[r.id] || null,
+    createdAt: r.created_at,
+  }));
+}
+
+/**
+ * Admin unlocks contact without waiting for proof (manual approve).
+ * Also marks any pending CONNECTION proof as verified.
+ */
+async function unlockConnection(connectionId, adminId, { note } = {}) {
+  const { data: conn, error } = await supabase
+    .from('connections')
+    .select('*, listings:listing_id(title)')
+    .eq('id', connectionId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!conn) throw notFound('Connection not found');
+  if (conn.status === 'UNLOCKED') return { ok: true, connection: conn, already: true };
+  if (conn.status === 'REJECTED') throw conflict('Connection was rejected');
+
+  const { data: updated, error: upErr } = await supabase
+    .from('connections')
+    .update({ status: 'UNLOCKED' })
+    .eq('id', connectionId)
+    .select('*')
+    .single();
+  if (upErr) throw upErr;
+
+  // Clear pending proofs for this connection
+  await supabase
+    .from('payment_proofs')
+    .update({
+      status: 'VERIFIED',
+      reviewed_by: adminId,
+      reviewed_at: new Date().toISOString(),
+      admin_note: note || 'Unlocked by admin',
+    })
+    .eq('connection_id', connectionId)
+    .eq('status', 'PENDING');
+
+  await logAction(adminId, 'CONNECTION_UNLOCK', 'connection', connectionId, { note });
+  emit(EVENTS.CONNECTION_UNLOCKED, {
+    connectionId,
+    listingId: conn.listing_id,
+    requesterId: conn.requester_id,
+    sellerId: conn.seller_id,
+    listingTitle: conn.listings?.title,
+    kind: 'CONNECTION',
+  });
+
+  return { ok: true, connection: updated };
+}
+
+async function rejectConnection(connectionId, adminId, { reason } = {}) {
+  const { data: conn } = await supabase.from('connections').select('*').eq('id', connectionId).maybeSingle();
+  if (!conn) throw notFound('Connection not found');
+  if (conn.status === 'UNLOCKED') throw conflict('Already unlocked — cannot reject');
+
+  const { data: updated, error } = await supabase
+    .from('connections')
+    .update({ status: 'REJECTED' })
+    .eq('id', connectionId)
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  await supabase
+    .from('payment_proofs')
+    .update({
+      status: 'REJECTED',
+      reviewed_by: adminId,
+      reviewed_at: new Date().toISOString(),
+      admin_note: reason || 'Rejected by admin',
+    })
+    .eq('connection_id', connectionId)
+    .eq('status', 'PENDING');
+
+  await logAction(adminId, 'CONNECTION_REJECT', 'connection', connectionId, { reason });
+  emit(EVENTS.CONNECTION_REJECTED, {
+    connectionId,
+    requesterId: conn.requester_id,
+    sellerId: conn.seller_id,
+    reason,
+  });
+
+  return { ok: true, connection: updated };
+}
+
 module.exports = {
   dashboard,
   listPendingProofs,
@@ -457,4 +589,7 @@ module.exports = {
   logAction,
   sendListingReminder,
   reopenListing,
+  listConnections,
+  unlockConnection,
+  rejectConnection,
 };
