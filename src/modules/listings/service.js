@@ -30,6 +30,18 @@ async function likedSetFor(userId) {
   return new Set((data || []).map((r) => r.listing_id));
 }
 
+/** Seller ids whose identity is VERIFIED — used for feed verified badge. */
+async function verifiedSellerSet(sellerIds) {
+  const ids = [...new Set((sellerIds || []).filter(Boolean))];
+  if (!ids.length) return new Set();
+  const { data } = await supabase
+    .from('users')
+    .select('id')
+    .in('id', ids)
+    .eq('identity_verification_status', 'VERIFIED');
+  return new Set((data || []).map((r) => r.id));
+}
+
 function publicFilter(q) {
   // Live published listings. unavailable_at is filtered in JS so the feed still works
   // if the v5 migration has not been applied yet (missing column must not break the API).
@@ -84,12 +96,14 @@ async function list(filters, cursor, userId) {
 
   const unlocked = await unlockSetFor(userId);
   const liked = await likedSetFor(userId);
+  const verified = await verifiedSellerSet(rows.map((r) => r.seller_id));
 
   const items = rows.map((r) =>
     mapListing(r, {
       isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
       liked: liked.has(r.id),
       isOwner: r.seller_id === userId,
+      sellerVerified: verified.has(r.seller_id),
     })
   );
 
@@ -124,10 +138,12 @@ async function getById(id, userId) {
 
   const unlocked = await unlockSetFor(userId);
   const liked = await likedSetFor(userId);
+  const verified = await verifiedSellerSet([data.seller_id]);
   return mapListing(data, {
     isUnlocked: unlocked.has(data.id) || data.seller_id === userId,
     liked: liked.has(data.id),
     isOwner: data.seller_id === userId,
+    sellerVerified: verified.has(data.seller_id),
   });
 }
 
@@ -157,15 +173,16 @@ async function saved(userId) {
   if (error) throw error;
 
   const unlocked = await unlockSetFor(userId);
-  return (data || [])
-    .filter((r) => !r.unavailable_at)
-    .map((r) =>
-      mapListing(r, {
-        isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
-        liked: true,
-        isOwner: r.seller_id === userId,
-      })
-    );
+  const rows = (data || []).filter((r) => !r.unavailable_at);
+  const verified = await verifiedSellerSet(rows.map((r) => r.seller_id));
+  return rows.map((r) =>
+    mapListing(r, {
+      isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
+      liked: true,
+      isOwner: r.seller_id === userId,
+      sellerVerified: verified.has(r.seller_id),
+    })
+  );
 }
 
 async function toggleLike(listingId, userId) {
@@ -486,16 +503,16 @@ async function similar(id, userId) {
 
   const unlocked = await unlockSetFor(userId);
   const liked = await likedSetFor(userId);
-  return (data || [])
-    .filter((r) => !r.unavailable_at)
-    .slice(0, 4)
-    .map((r) =>
-      mapListing(r, {
-        isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
-        liked: liked.has(r.id),
-        isOwner: r.seller_id === userId,
-      })
-    );
+  const rows = (data || []).filter((r) => !r.unavailable_at).slice(0, 4);
+  const verified = await verifiedSellerSet(rows.map((r) => r.seller_id));
+  return rows.map((r) =>
+    mapListing(r, {
+      isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
+      liked: liked.has(r.id),
+      isOwner: r.seller_id === userId,
+      sellerVerified: verified.has(r.seller_id),
+    })
+  );
 }
 
 module.exports = {

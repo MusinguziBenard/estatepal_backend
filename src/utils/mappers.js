@@ -75,12 +75,20 @@ function mapListing(row, opts = {}) {
     requestsCount: row.requests_count ?? 0,
     views: row.views_count ?? undefined,
     interests: row.interests_count ?? 0,
+    interestsCount: row.interests_count ?? 0,
     unavailableAt: row.unavailable_at || undefined,
     unavailableReason: row.unavailable_reason || undefined,
     publishedAt: row.published_at || undefined,
     createdAt: row.created_at || undefined,
     canOwnerEdit: false, // computed by caller if needed
     isOwner: !!opts.isOwner,
+    sellerVerified:
+      opts.sellerVerified != null
+        ? !!opts.sellerVerified
+        : row.seller_verified === true ||
+          row.identity_verification_status === 'VERIFIED' ||
+          row.users?.identity_verification_status === 'VERIFIED' ||
+          false,
   };
 
   // Owner edit window: 2 hours from created_at
