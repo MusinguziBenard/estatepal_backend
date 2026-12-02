@@ -31,12 +31,12 @@ async function likedSetFor(userId) {
 }
 
 function publicFilter(q) {
-  // Only live, available listings appear in the public feed
+  // Live published listings. unavailable_at is filtered in JS so the feed still works
+  // if the v5 migration has not been applied yet (missing column must not break the API).
   let query = supabase
     .from('listings')
     .select('*', { count: 'exact' })
-    .eq('status', 'PUBLISHED')
-    .is('unavailable_at', null);
+    .eq('status', 'PUBLISHED');
 
   if (q.district) query = query.eq('district', q.district);
   if (q.category) query = query.eq('category', q.category);
@@ -79,10 +79,13 @@ async function list(filters, cursor, userId) {
   const { data, error, count } = await query;
   if (error) throw error;
 
+  // Hide sold/unavailable even if DB column is missing (row.unavailable_at === undefined → keep)
+  const rows = (data || []).filter((r) => !r.unavailable_at);
+
   const unlocked = await unlockSetFor(userId);
   const liked = await likedSetFor(userId);
 
-  const items = (data || []).map((r) =>
+  const items = rows.map((r) =>
     mapListing(r, {
       isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
       liked: liked.has(r.id),
@@ -150,18 +153,19 @@ async function saved(userId) {
     .from('listings')
     .select('*')
     .in('id', ids)
-    .eq('status', 'PUBLISHED')
-    .is('unavailable_at', null);
+    .eq('status', 'PUBLISHED');
   if (error) throw error;
 
   const unlocked = await unlockSetFor(userId);
-  return (data || []).map((r) =>
-    mapListing(r, {
-      isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
-      liked: true,
-      isOwner: r.seller_id === userId,
-    })
-  );
+  return (data || [])
+    .filter((r) => !r.unavailable_at)
+    .map((r) =>
+      mapListing(r, {
+        isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
+        liked: true,
+        isOwner: r.seller_id === userId,
+      })
+    );
 }
 
 async function toggleLike(listingId, userId) {
@@ -476,20 +480,22 @@ async function similar(id, userId) {
     .from('listings')
     .select('*')
     .eq('status', 'PUBLISHED')
-    .is('unavailable_at', null)
     .neq('id', id)
     .or(`district.eq.${base.district},category.eq.${base.category}`)
-    .limit(4);
+    .limit(8);
 
   const unlocked = await unlockSetFor(userId);
   const liked = await likedSetFor(userId);
-  return (data || []).map((r) =>
-    mapListing(r, {
-      isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
-      liked: liked.has(r.id),
-      isOwner: r.seller_id === userId,
-    })
-  );
+  return (data || [])
+    .filter((r) => !r.unavailable_at)
+    .slice(0, 4)
+    .map((r) =>
+      mapListing(r, {
+        isUnlocked: unlocked.has(r.id) || r.seller_id === userId,
+        liked: liked.has(r.id),
+        isOwner: r.seller_id === userId,
+      })
+    );
 }
 
 module.exports = {
