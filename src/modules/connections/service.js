@@ -65,13 +65,18 @@ async function request(listingId, userId) {
 async function mine(userId) {
   const { data, error } = await supabase
     .from('connections')
-    .select('*, listings(title)')
+    .select('*')
     .eq('requester_id', userId)
     .order('created_at', { ascending: false });
   if (error) throw error;
-  return (data || []).map((r) =>
-    mapConnection(r, 'SENT', r.listings?.title)
-  );
+  const rows = data || [];
+  const listingIds = [...new Set(rows.map((r) => r.listing_id).filter(Boolean))];
+  const titles = {};
+  if (listingIds.length) {
+    const { data: listings } = await supabase.from('listings').select('id, title').in('id', listingIds);
+    for (const l of listings || []) titles[l.id] = l.title;
+  }
+  return rows.map((r) => mapConnection(r, 'SENT', titles[r.listing_id]));
 }
 
 async function received(sellerId, listingId) {
@@ -89,22 +94,33 @@ async function received(sellerId, listingId) {
 
   const { data, error } = await supabase
     .from('connections')
-    .select('*, listings(title), users:requester_id(name, phone)')
+    .select('*')
     .in('listing_id', listingIds)
     .order('created_at', { ascending: false });
   if (error) throw error;
 
-  return (data || []).map((r) => {
-    const mapped = mapConnection(
+  const rows = data || [];
+  const reqIds = [...new Set(rows.map((r) => r.requester_id).filter(Boolean))];
+  const titles = {};
+  const { data: listings } = await supabase.from('listings').select('id, title').in('id', listingIds);
+  for (const l of listings || []) titles[l.id] = l.title;
+  const usersById = {};
+  if (reqIds.length) {
+    const { data: users } = await supabase.from('users').select('id, name, phone').in('id', reqIds);
+    for (const u of users || []) usersById[u.id] = u;
+  }
+
+  return rows.map((r) => {
+    const u = usersById[r.requester_id];
+    return mapConnection(
       {
         ...r,
-        requester_name: r.users?.name || 'Buyer',
-        requester_phone: r.users?.phone || '',
+        requester_name: u?.name || 'Buyer',
+        requester_phone: u?.phone || '',
       },
       'RECEIVED',
-      r.listings?.title
+      titles[r.listing_id]
     );
-    return mapped;
   });
 }
 

@@ -7,9 +7,10 @@ const { emit, EVENTS } = require('../../events/bus');
  * Creates it lazily on first message or when opening the chat screen.
  */
 async function ensureThread(connectionId, userId) {
+  // No nested embeds — live DB may lack FKs in PostgREST schema cache.
   const { data: conn } = await supabase
     .from('connections')
-    .select('*, listings(id, seller_id, status, unavailable_at, title)')
+    .select('*')
     .eq('id', connectionId)
     .maybeSingle();
   if (!conn) throw notFound('Connection not found');
@@ -17,7 +18,11 @@ async function ensureThread(connectionId, userId) {
     throw forbidden('Chat is only available after contact is unlocked');
   }
 
-  const listing = conn.listings;
+  const { data: listing } = await supabase
+    .from('listings')
+    .select('id, seller_id, status, unavailable_at, title')
+    .eq('id', conn.listing_id)
+    .maybeSingle();
   if (!listing) throw notFound('Listing not found');
   if (listing.unavailable_at || ['SOLD', 'LEASED', 'UNAVAILABLE', 'EXPIRED', 'REJECTED'].includes(listing.status)) {
     throw conflict('This property is no longer available. Chat is closed.');
@@ -86,12 +91,18 @@ function mapMessage(row) {
 async function listThreads(userId) {
   const { data, error } = await supabase
     .from('chat_threads')
-    .select('*, listings(title)')
+    .select('*')
     .or(`buyer_id.eq.${userId},seller_id.eq.${userId}`)
     .order('last_message_at', { ascending: false, nullsFirst: false });
   if (error) throw error;
-
-  return (data || []).map((t) => mapThread(t, t.listings?.title));
+  const rows = data || [];
+  const listingIds = [...new Set(rows.map((t) => t.listing_id).filter(Boolean))];
+  const titles = {};
+  if (listingIds.length) {
+    const { data: listings } = await supabase.from('listings').select('id, title').in('id', listingIds);
+    for (const l of listings || []) titles[l.id] = l.title;
+  }
+  return rows.map((t) => mapThread(t, titles[t.listing_id]));
 }
 
 async function getMessages(threadId, userId, { cursor, limit = 50 } = {}) {
@@ -137,7 +148,7 @@ async function sendMessage(threadId, userId, body) {
 
   const { data: thread } = await supabase
     .from('chat_threads')
-    .select('*, listings(title, unavailable_at, status)')
+    .select('*')
     .eq('id', threadId)
     .maybeSingle();
   if (!thread) throw notFound('Thread not found');
@@ -147,7 +158,11 @@ async function sendMessage(threadId, userId, body) {
   if (thread.closed_at) {
     throw conflict('This chat is closed. The property is no longer available.');
   }
-  const listing = thread.listings;
+  const { data: listing } = await supabase
+    .from('listings')
+    .select('id, status, unavailable_at, title')
+    .eq('id', thread.listing_id)
+    .maybeSingle();
   if (listing?.unavailable_at || ['SOLD', 'LEASED', 'UNAVAILABLE'].includes(listing?.status)) {
     // Defensive close
     await supabase

@@ -36,29 +36,60 @@ async function dashboard() {
 }
 
 async function listPendingProofs() {
-  // Explicit FK aliases: payment_proofs has two FKs to users (user_id + reviewed_by),
-  // so bare `users(...)` fails with "more than one relationship was found".
+  // Plain selects — live DB may not expose FKs in PostgREST schema cache.
   const { data, error } = await supabase
     .from('payment_proofs')
-    .select('*, users:user_id(phone, name), listings:listing_id(title, reference)')
+    .select('*')
     .eq('status', 'PENDING')
     .order('created_at', { ascending: true });
   if (error) throw error;
-  return data || [];
+  const rows = data || [];
+  if (!rows.length) return [];
+
+  const userIds = [...new Set(rows.map((r) => r.user_id).filter(Boolean))];
+  const listingIds = [...new Set(rows.map((r) => r.listing_id).filter(Boolean))];
+  const usersById = {};
+  const listingsById = {};
+  if (userIds.length) {
+    const { data: users } = await supabase.from('users').select('id, phone, name').in('id', userIds);
+    for (const u of users || []) usersById[u.id] = u;
+  }
+  if (listingIds.length) {
+    const { data: listings } = await supabase.from('listings').select('id, title, reference').in('id', listingIds);
+    for (const l of listings || []) listingsById[l.id] = l;
+  }
+
+  return rows.map((r) => ({
+    ...r,
+    users: usersById[r.user_id] ? { phone: usersById[r.user_id].phone, name: usersById[r.user_id].name } : null,
+    listings: listingsById[r.listing_id]
+      ? { title: listingsById[r.listing_id].title, reference: listingsById[r.listing_id].reference }
+      : null,
+  }));
 }
 
 async function listListings({ status, q, limit = 50 }) {
-  let query = supabase.from('listings').select('*, users:seller_id(phone, name)').order('created_at', { ascending: false }).limit(limit);
+  let query = supabase.from('listings').select('*').order('created_at', { ascending: false }).limit(limit);
   if (status) query = query.eq('status', status);
-  if (q) query = query.ilike('title', `%${q}%`);
+  if (q) query = query.or(`title.ilike.%${q}%,district.ilike.%${q}%,reference.ilike.%${q}%`);
   const { data, error } = await query;
   if (error) throw error;
-  return (data || []).map((r) => ({
-    ...mapListing(r, { isUnlocked: true, isOwner: true, hideOwnership: false }),
-    sellerPhone: r.users?.phone,
-    sellerName: r.users?.name,
-    feeUGX: r.fee_ugx,
-  }));
+  const rows = data || [];
+  const sellerIds = [...new Set(rows.map((r) => r.seller_id).filter(Boolean))];
+  const sellersById = {};
+  if (sellerIds.length) {
+    const { data: sellers } = await supabase.from('users').select('id, phone, name').in('id', sellerIds);
+    for (const s of sellers || []) sellersById[s.id] = s;
+  }
+  return rows.map((r) => {
+    const mapped = mapListing(r, { isUnlocked: true, isOwner: true, hideOwnership: false });
+    const s = sellersById[r.seller_id];
+    if (s) {
+      mapped.sellerName = s.name;
+      mapped.sellerPhone = s.phone;
+    }
+    return mapped;
+  });
 }
 
 async function approveListing(listingId, adminId, { note } = {}) {
@@ -443,13 +474,14 @@ async function reopenListing(listingId, adminId) {
 
 /**
  * All contact/connection requests so admin can see them even before a proof exists.
+ * connections has requester_id + listing_id only — seller is listings.seller_id.
  */
 async function listConnections({ status, limit = 100 } = {}) {
+  // Plain selects only — no nested embeds that depend on schema-cache relationships.
+  // connections: listing_id + requester_id (no seller_id column on this table).
   let q = supabase
     .from('connections')
-    .select(
-      '*, listings:listing_id(id, title, district, status, reference), requester:requester_id(id, name, phone), seller:seller_id(id, name, phone)'
-    )
+    .select('*')
     .order('created_at', { ascending: false })
     .limit(limit);
   if (status) q = q.eq('status', status);
@@ -457,53 +489,98 @@ async function listConnections({ status, limit = 100 } = {}) {
   if (error) throw error;
 
   const rows = data || [];
-  // Attach pending proof if any (CONNECTION kind)
-  const ids = rows.map((r) => r.id);
-  let proofsByConn = {};
-  if (ids.length) {
-    const { data: proofs } = await supabase
-      .from('payment_proofs')
-      .select('id, connection_id, status, reference_code, created_at, amount_ugx')
-      .in('connection_id', ids)
-      .order('created_at', { ascending: false });
-    for (const p of proofs || []) {
-      if (!proofsByConn[p.connection_id]) proofsByConn[p.connection_id] = p;
-    }
+  if (!rows.length) return [];
+
+  const listingIds = [...new Set(rows.map((r) => r.listing_id).filter(Boolean))];
+  const requesterIds = [...new Set(rows.map((r) => r.requester_id).filter(Boolean))];
+  const connIds = rows.map((r) => r.id);
+
+  const [{ data: listings }, { data: requesters }, { data: proofs }] = await Promise.all([
+    listingIds.length
+      ? supabase
+          .from('listings')
+          .select('id, title, district, status, reference, seller_id')
+          .in('id', listingIds)
+      : Promise.resolve({ data: [] }),
+    requesterIds.length
+      ? supabase.from('users').select('id, name, phone').in('id', requesterIds)
+      : Promise.resolve({ data: [] }),
+    connIds.length
+      ? supabase
+          .from('payment_proofs')
+          .select('id, connection_id, status, reference_code, created_at, amount_ugx')
+          .in('connection_id', connIds)
+          .order('created_at', { ascending: false })
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  const listingsById = {};
+  for (const l of listings || []) listingsById[l.id] = l;
+
+  const sellerIds = [...new Set((listings || []).map((l) => l.seller_id).filter(Boolean))];
+  const sellersById = {};
+  if (sellerIds.length) {
+    const { data: sellers } = await supabase
+      .from('users')
+      .select('id, name, phone')
+      .in('id', sellerIds);
+    for (const s of sellers || []) sellersById[s.id] = s;
   }
 
-  return rows.map((r) => ({
-    id: r.id,
-    listingId: r.listing_id,
-    listingTitle: r.listings?.title || '',
-    listingDistrict: r.listings?.district || '',
-    listingStatus: r.listings?.status || '',
-    listingReference: r.listings?.reference || r.reference || '',
-    status: r.status,
-    feeUGX: r.fee_ugx != null ? Number(r.fee_ugx) : undefined,
-    reference: r.reference || undefined,
-    requester: r.requester
-      ? { id: r.requester.id, name: r.requester.name, phone: r.requester.phone }
-      : null,
-    seller: r.seller ? { id: r.seller.id, name: r.seller.name, phone: r.seller.phone } : null,
-    pendingProof: proofsByConn[r.id] || null,
-    createdAt: r.created_at,
-  }));
+  const usersById = {};
+  for (const u of requesters || []) usersById[u.id] = u;
+
+  const proofsByConn = {};
+  for (const pr of proofs || []) {
+    if (!proofsByConn[pr.connection_id]) proofsByConn[pr.connection_id] = pr;
+  }
+
+  return rows.map((r) => {
+    const listing = listingsById[r.listing_id] || null;
+    const requester = usersById[r.requester_id] || null;
+    const seller = listing?.seller_id ? sellersById[listing.seller_id] || null : null;
+    return {
+      id: r.id,
+      listingId: r.listing_id,
+      listingTitle: listing?.title || '',
+      listingDistrict: listing?.district || '',
+      listingStatus: listing?.status || '',
+      listingReference: listing?.reference || r.reference || '',
+      status: r.status,
+      feeUGX: r.fee_ugx != null ? Number(r.fee_ugx) : undefined,
+      reference: r.reference || undefined,
+      requester: requester
+        ? { id: requester.id, name: requester.name, phone: requester.phone }
+        : null,
+      seller: seller ? { id: seller.id, name: seller.name, phone: seller.phone } : null,
+      pendingProof: proofsByConn[r.id] || null,
+      createdAt: r.created_at,
+    };
+  });
 }
 
-/**
- * Admin unlocks contact without waiting for proof (manual approve).
- * Also marks any pending CONNECTION proof as verified.
- */
 async function unlockConnection(connectionId, adminId, { note } = {}) {
   const { data: conn, error } = await supabase
     .from('connections')
-    .select('*, listings:listing_id(title)')
+    .select('*')
     .eq('id', connectionId)
     .maybeSingle();
   if (error) throw error;
   if (!conn) throw notFound('Connection not found');
   if (conn.status === 'UNLOCKED') return { ok: true, connection: conn, already: true };
   if (conn.status === 'REJECTED') throw conflict('Connection was rejected');
+
+  let listingTitle = '';
+  let sellerId = null;
+  if (conn.listing_id) {
+    const { data: listing } = await supabase
+      .from('listings')
+      .select('title, seller_id')
+      .eq('id', conn.listing_id)
+      .maybeSingle();
+    listingTitle = listing?.title || '';
+    sellerId = listing?.seller_id || null;
+  }
 
   const { data: updated, error: upErr } = await supabase
     .from('connections')
@@ -513,14 +590,13 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
     .single();
   if (upErr) throw upErr;
 
-  // Clear pending proofs for this connection
   await supabase
     .from('payment_proofs')
     .update({
       status: 'VERIFIED',
       reviewed_by: adminId,
       reviewed_at: new Date().toISOString(),
-      admin_note: note || 'Unlocked by admin',
+      note: note || 'Unlocked by admin',
     })
     .eq('connection_id', connectionId)
     .eq('status', 'PENDING');
@@ -530,8 +606,8 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
     connectionId,
     listingId: conn.listing_id,
     requesterId: conn.requester_id,
-    sellerId: conn.seller_id,
-    listingTitle: conn.listings?.title,
+    sellerId,
+    listingTitle,
     kind: 'CONNECTION',
   });
 
@@ -557,7 +633,7 @@ async function rejectConnection(connectionId, adminId, { reason } = {}) {
       status: 'REJECTED',
       reviewed_by: adminId,
       reviewed_at: new Date().toISOString(),
-      admin_note: reason || 'Rejected by admin',
+      note: reason || 'Rejected by admin',
     })
     .eq('connection_id', connectionId)
     .eq('status', 'PENDING');
@@ -566,7 +642,7 @@ async function rejectConnection(connectionId, adminId, { reason } = {}) {
   emit(EVENTS.CONNECTION_REJECTED, {
     connectionId,
     requesterId: conn.requester_id,
-    sellerId: conn.seller_id,
+    sellerId: null,
     reason,
   });
 

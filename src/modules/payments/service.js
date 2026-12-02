@@ -168,14 +168,23 @@ async function verifyProof(proofId, adminId, { approve = true, note } = {}) {
       .from('connections')
       .update({ status: 'UNLOCKED' })
       .eq('id', proof.connection_id)
-      .select('*, listings(seller_id, title)')
+      .select('*')
       .single();
 
+    let sellerId = null;
+    if (conn?.listing_id) {
+      const { data: listingRow } = await supabase
+        .from('listings')
+        .select('seller_id')
+        .eq('id', conn.listing_id)
+        .maybeSingle();
+      sellerId = listingRow?.seller_id || null;
+    }
     emit(EVENTS.CONNECTION_UNLOCKED, {
       connectionId: conn.id,
       listingId: conn.listing_id,
       requesterId: conn.requester_id,
-      sellerId: conn.listings?.seller_id,
+      sellerId,
     });
     emit(EVENTS.PAYMENT_VERIFIED, {
       kind: 'CONNECTION',
