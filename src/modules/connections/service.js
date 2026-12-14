@@ -13,7 +13,6 @@ async function request(listingId, userId) {
   }
   if (listing.seller_id === userId) throw validation('Cannot connect to your own listing');
 
-  // Existing connection from this user?
   const { data: existing } = await supabase
     .from('connections')
     .select('*')
@@ -25,16 +24,16 @@ async function request(listingId, userId) {
     if (['UNLOCKED', 'AWAITING_PAYMENT', 'PROOF_SUBMITTED'].includes(existing.status)) {
       return mapConnection(existing, 'SENT', listing.title);
     }
-    // FAILED / REJECTED / EXPIRED → allow new request by updating row
   }
 
   const fee = config.fees?.connection || 5000;
+  const isRestart = existing && ['FAILED', 'REJECTED', 'EXPIRED'].includes(existing.status);
 
   let data = null;
   let lastError = null;
   for (let attempt = 0; attempt < 5; attempt++) {
     const ref = attempt === 0 ? reference('CON') : referenceRetry('CON');
-    if (existing && ['FAILED', 'REJECTED', 'EXPIRED'].includes(existing.status)) {
+    if (isRestart) {
       const result = await supabase
         .from('connections')
         .update({
@@ -75,9 +74,7 @@ async function request(listingId, userId) {
       lastError = result.error;
       const msg = String(result.error.message || '');
       if (result.error.code === '23505' || msg.includes('duplicate key')) {
-        // unique (listing_id, requester_id) or reference
         if (msg.includes('reference')) continue;
-        // already exists — fetch
         const { data: again } = await supabase
           .from('connections')
           .select('*')
@@ -94,11 +91,12 @@ async function request(listingId, userId) {
     throw validation('Could not start connection. Please try again.');
   }
 
-  // bump requests_count
-  await supabase
-    .from('listings')
-    .update({ requests_count: (listing.requests_count || 0) + 1 })
-    .eq('id', listingId);
+  if (!isRestart) {
+    await supabase
+      .from('listings')
+      .update({ requests_count: (listing.requests_count || 0) + 1 })
+      .eq('id', listingId);
+  }
 
   emit(EVENTS.CONNECTION_REQUESTED, {
     connectionId: data.id,
@@ -114,19 +112,24 @@ async function request(listingId, userId) {
 async function mine(userId) {
   const { data, error } = await supabase
     .from('connections')
-    .select('*, listings(title)')
+    .select('*, listings!connections_listing_id_fkey(title)')
     .eq('requester_id', userId)
     .order('created_at', { ascending: false });
   if (error) throw error;
   return (data || []).map((r) => mapConnection(r, 'SENT', r.listings?.title));
 }
 
+/**
+ * Seller inbox: all connections for their listings (or one listing).
+ * Loads requester profiles separately so a bad PostgREST embed never hides rows.
+ */
 async function received(sellerId, listingId) {
   let listingIds;
   if (listingId) {
-    const { data: l } = await supabase.from('listings').select('id, seller_id').eq('id', listingId).maybeSingle();
+    const id = Array.isArray(listingId) ? listingId[0] : String(listingId);
+    const { data: l } = await supabase.from('listings').select('id, seller_id').eq('id', id).maybeSingle();
     if (!l || l.seller_id !== sellerId) return [];
-    listingIds = [listingId];
+    listingIds = [l.id];
   } else {
     const { data: mineListings } = await supabase.from('listings').select('id').eq('seller_id', sellerId);
     listingIds = (mineListings || []).map((x) => x.id);
@@ -135,30 +138,63 @@ async function received(sellerId, listingId) {
 
   const { data, error } = await supabase
     .from('connections')
-    .select('*, listings(title), users:requester_id(name, phone)')
+    .select('*, listings!connections_listing_id_fkey(title)')
     .in('listing_id', listingIds)
     .order('created_at', { ascending: false });
-  if (error) throw error;
 
-  return (data || []).map((r) =>
-    mapConnection(
+  if (error) {
+    console.error('[connections] received query error', error);
+    throw error;
+  }
+
+  const rows = data || [];
+  if (!rows.length) return [];
+
+  const requesterIds = [...new Set(rows.map((r) => r.requester_id).filter(Boolean))];
+  const profileById = {};
+  if (requesterIds.length) {
+    const { data: users, error: userErr } = await supabase
+      .from('users')
+      .select('id, name, phone')
+      .in('id', requesterIds);
+    if (userErr) {
+      console.warn('[connections] received user lookup failed', userErr.message);
+    } else {
+      for (const u of users || []) profileById[u.id] = u;
+    }
+  }
+
+  return rows.map((r) => {
+    const profile = profileById[r.requester_id] || {};
+    return mapConnection(
       {
         ...r,
-        requester_name: r.users?.name || 'Buyer',
-        requester_phone: r.users?.phone || '',
+        requester_name: profile.name || 'Buyer',
+        requester_phone: profile.phone || '',
       },
       'RECEIVED',
       r.listings?.title
-    )
-  );
+    );
+  });
 }
 
-/**
- * Owner (after 6h) or admin marks connection failed.
- * Closes this connection only. Listing returns to the public feed (PUBLISHED)
- * when this connection was the active deal lock — it is NOT sent to PENDING_REAPPROVAL.
- * Previous buyer's chat window remains until chat_expires_at.
- */
+async function countsByListingIds(listingIds) {
+  if (!listingIds || !listingIds.length) return {};
+  const { data, error } = await supabase
+    .from('connections')
+    .select('listing_id')
+    .in('listing_id', listingIds);
+  if (error) {
+    console.warn('[connections] countsByListingIds', error.message);
+    return {};
+  }
+  const counts = {};
+  for (const row of data || []) {
+    counts[row.listing_id] = (counts[row.listing_id] || 0) + 1;
+  }
+  return counts;
+}
+
 async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}) {
   const { data: conn } = await supabase.from('connections').select('*').eq('id', connectionId).maybeSingle();
   if (!conn) throw notFound('Connection not found');
@@ -169,7 +205,6 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
 
   if (!isAdmin) {
     if (listing.seller_id !== userId) throw forbidden('Only the property owner can mark this connection failed');
-    // Owner must wait 6 hours from unlock
     if (conn.unlocked_at) {
       const unlockMs = new Date(conn.unlocked_at).getTime();
       if (Date.now() - unlockMs < 6 * 60 * 60 * 1000) {
@@ -189,8 +224,6 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
     })
     .eq('id', connectionId);
 
-  // Withdraw this connection from the listing and put the listing back on the feed.
-  // Do NOT send the listing to PENDING_REAPPROVAL — only end the failed deal.
   const wasActiveDeal =
     listing.active_connection_id === connectionId ||
     listing.feed_locked_by_connection_id === connectionId ||
@@ -207,8 +240,6 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
 
   await supabase.from('listings').update(listingPatch).eq('id', listing.id);
 
-  // Chat stays open until chat_expires_at (do not close thread here)
-
   emit(EVENTS.CONNECTION_FAILED, {
     connectionId,
     listingId: listing.id,
@@ -220,4 +251,4 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
   return { ok: true, listingId: listing.id, status: 'FAILED', listingStatus: listingPatch.status || listing.status };
 }
 
-module.exports = { request, mine, received, markFailed };
+module.exports = { request, mine, received, markFailed, countsByListingIds };

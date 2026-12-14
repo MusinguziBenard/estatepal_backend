@@ -33,7 +33,7 @@ async function connectionSixHourReminders() {
   const cutoff = new Date(Date.now() - SIX_HOURS_MS).toISOString();
   const { data: conns } = await supabase
     .from('connections')
-    .select('*, listings(id, title, seller_id)')
+    .select('*, listings!connections_listing_id_fkey(id, title, seller_id)')
     .eq('status', 'UNLOCKED')
     .is('feed_lock_reminded_at', null)
     .lte('unlocked_at', cutoff)

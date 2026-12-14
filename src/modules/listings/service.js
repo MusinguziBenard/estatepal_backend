@@ -9,6 +9,7 @@ const { uploadImage } = require('../../services/cloudinary');
 
 const OWNER_EDIT_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
 const PENDING_STATUSES = ['AWAITING_PAYMENT', 'PROOF_SUBMITTED', 'UNDER_REVIEW'];
+const connectionsService = require('../connections/service');
 
 async function unlockSetFor(userId) {
   if (!userId) return new Set();
@@ -196,7 +197,19 @@ async function mine(userId) {
     .eq('seller_id', userId)
     .order('created_at', { ascending: false });
   if (error) throw error;
-  return (data || []).map((r) => mapListing(r, { isUnlocked: true, isOwner: true, liked: false }));
+  const rows = data || [];
+  // Live inbox counts from connections table (stored requests_count can drift)
+  let liveCounts = {};
+  try {
+    liveCounts = await connectionsService.countsByListingIds(rows.map((r) => r.id));
+  } catch (e) {
+    console.warn('[listings] mine live connection counts failed', e.message);
+  }
+  return rows.map((r) => {
+    const mapped = mapListing(r, { isUnlocked: true, isOwner: true, liked: false });
+    if (liveCounts[r.id] != null) mapped.requestsCount = liveCounts[r.id];
+    return mapped;
+  });
 }
 
 async function saved(userId) {
