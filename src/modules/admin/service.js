@@ -582,6 +582,8 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
   if (!conn) throw notFound('Connection not found');
   if (conn.status === 'UNLOCKED') return { ok: true, connection: conn, already: true };
   if (conn.status === 'REJECTED') throw conflict('Connection was rejected');
+  if (conn.status === 'FAILED') throw conflict('Connection was marked failed — this buyer cannot be reconnected. They must not be unlocked again.');
+  if (conn.status === 'EXPIRED') throw conflict('Connection chat window has expired');
 
   const now = new Date();
   const chatExpires = new Date(now);

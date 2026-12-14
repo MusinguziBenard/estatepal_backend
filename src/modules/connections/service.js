@@ -24,10 +24,15 @@ async function request(listingId, userId) {
     if (['UNLOCKED', 'AWAITING_PAYMENT', 'PROOF_SUBMITTED'].includes(existing.status)) {
       return mapConnection(existing, 'SENT', listing.title);
     }
+    // FAILED is terminal for this buyer on this listing — no reconnect
+    if (existing.status === 'FAILED') {
+      throw conflict('This connection was closed. You cannot request this listing again.');
+    }
   }
 
   const fee = config.fees?.connection || 5000;
-  const isRestart = existing && ['FAILED', 'REJECTED', 'EXPIRED'].includes(existing.status);
+  // REJECTED / EXPIRED can try again; FAILED cannot
+  const isRestart = existing && ['REJECTED', 'EXPIRED'].includes(existing.status);
 
   let data = null;
   let lastError = null;
