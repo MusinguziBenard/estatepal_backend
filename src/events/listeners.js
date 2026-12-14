@@ -486,7 +486,7 @@ function registerListeners() {
       const tokens = await tokensForUsers([e.requesterId]);
       await notify(tokens, {
         title: 'Connection ended',
-        body: 'The seller marked this connection as unsuccessful. Your chat stays open until its window ends.',
+        body: 'This connection was marked unsuccessful. Your chat stays open until its window ends. The listing is open to other buyers again.',
         data: { type: 'CONNECTION_FAILED', listingId: e.listingId, connectionId: e.connectionId },
       });
     }
@@ -494,17 +494,11 @@ function registerListeners() {
       const tokens = await tokensForUsers([e.sellerId]);
       await notify(tokens, {
         title: 'Connection marked failed',
-        body: 'Your listing is with admin for re-approval before it can appear in the feed again.',
+        body: 'That buyer connection is closed. Your listing is back on the public feed for new requests.',
         data: { type: 'CONNECTION_FAILED', listingId: e.listingId },
       });
     }
-    const admins = await adminUserIds();
-    const tokens = await tokensForUsers(admins);
-    await notify(tokens, {
-      title: 'Listing needs re-approval',
-      body: 'A connection was marked failed. Review and re-approve the listing to put it back in the feed.',
-      data: { type: 'PENDING_REAPPROVAL', listingId: e.listingId },
-    });
+    // No admin re-approval required — listing stays / returns to the feed.
   });
 
   on(EVENTS.LISTING_STILL_AVAILABLE, async (e) => {

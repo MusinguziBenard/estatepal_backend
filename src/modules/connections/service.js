@@ -155,7 +155,9 @@ async function received(sellerId, listingId) {
 
 /**
  * Owner (after 6h) or admin marks connection failed.
- * Listing goes to PENDING_REAPPROVAL; previous buyer's 7-day chat remains until expiry.
+ * Closes this connection only. Listing returns to the public feed (PUBLISHED)
+ * when this connection was the active deal lock — it is NOT sent to PENDING_REAPPROVAL.
+ * Previous buyer's chat window remains until chat_expires_at.
  */
 async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}) {
   const { data: conn } = await supabase.from('connections').select('*').eq('id', connectionId).maybeSingle();
@@ -187,16 +189,23 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
     })
     .eq('id', connectionId);
 
-  // Clear feed lock; send listing back for admin re-approval (do not auto-publish)
-  await supabase
-    .from('listings')
-    .update({
-      status: 'PENDING_REAPPROVAL',
-      feed_locked_at: null,
-      feed_locked_by_connection_id: null,
-      active_connection_id: null,
-    })
-    .eq('id', listing.id);
+  // Withdraw this connection from the listing and put the listing back on the feed.
+  // Do NOT send the listing to PENDING_REAPPROVAL — only end the failed deal.
+  const wasActiveDeal =
+    listing.active_connection_id === connectionId ||
+    listing.feed_locked_by_connection_id === connectionId ||
+    listing.status === 'IN_DEAL';
+
+  const listingPatch = {
+    feed_locked_at: null,
+    feed_locked_by_connection_id: null,
+    active_connection_id: null,
+  };
+  if (wasActiveDeal && !listing.unavailable_at) {
+    listingPatch.status = 'PUBLISHED';
+  }
+
+  await supabase.from('listings').update(listingPatch).eq('id', listing.id);
 
   // Chat stays open until chat_expires_at (do not close thread here)
 
@@ -208,7 +217,7 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
     reason: reason || 'UNRESPONSIVE',
   });
 
-  return { ok: true, listingId: listing.id, status: 'FAILED' };
+  return { ok: true, listingId: listing.id, status: 'FAILED', listingStatus: listingPatch.status || listing.status };
 }
 
 module.exports = { request, mine, received, markFailed };
