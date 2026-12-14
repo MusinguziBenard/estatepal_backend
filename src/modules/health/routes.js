@@ -39,12 +39,28 @@ router.get('/app-config', (_req, res) => {
   res.json({
     support: config.support,
     ownerEditWindowHours: config.ownerEditWindowHours || 2,
-    listingExpiryDays: config.listingExpiryDays,
+    listingExpiryDays: config.listingExpiryDays || 30,
+    connectionChatWindowDays: 7,
+    connectionFeedLockHours: 6,
+    // Primary categories stay Land & Sugarcane; OTHER is secondary for custom assets
+    categories: [
+      { id: 'LAND', label: 'Land', primary: true },
+      { id: 'SUGARCANE_PLANTATION', label: 'Sugarcane', primary: true },
+      { id: 'OTHER', label: 'Other', primary: false },
+    ],
     // Soft labels (no payment language for store review)
     labels: {
       verifyWithAdmin: 'Verify with admin',
       adminVerify: 'Admin verify',
       contactUnlocked: 'Contact unlocked — chat inside the app',
+    },
+    // Buyer disclaimer for physical products / assets (non-disruptive, always-on copy)
+    disclaimer: {
+      title: 'Buyer responsibility',
+      body:
+        'Always verify the authenticity, ownership, and condition of any property or item before paying. Meet in safe public places, involve trusted witnesses where possible, and cooperate with local authorities if anything appears fraudulent. EstatePal connects buyers and sellers; it does not guarantee titles, quality, or outcomes of off-platform deals.',
+      short:
+        'Verify authenticity and ownership before any payment. Cooperate with local authorities if needed.',
     },
   });
 });

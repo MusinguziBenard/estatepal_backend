@@ -75,7 +75,7 @@ router.patch(
       .object({
         title: z.string().min(3).optional(),
         description: z.string().max(4000).nullable().optional(),
-        category: z.enum(['LAND', 'SUGARCANE_PLANTATION']).optional(),
+        category: z.enum(['LAND', 'SUGARCANE_PLANTATION', 'OTHER']).optional(),
         transactionType: z.enum(['SALE', 'LEASE']).optional(),
         acreage: z.number().positive().or(z.string()).optional(),
         unitPrice: z.number().positive().or(z.string()).optional(),
@@ -101,10 +101,13 @@ router.patch(
             'PROOF_SUBMITTED',
             'UNDER_REVIEW',
             'PUBLISHED',
+            'IN_DEAL',
+            'PENDING_REAPPROVAL',
             'EXPIRED',
             'SOLD',
             'LEASED',
             'REJECTED',
+            'UNAVAILABLE',
           ])
           .optional(),
         contactPhone: z.string().optional(),

@@ -115,14 +115,27 @@ async function approveListing(listingId, adminId, { note } = {}) {
   }
 
   const expires = new Date();
-  expires.setDate(expires.getDate() + config.listingExpiryDays);
+  expires.setDate(expires.getDate() + (config.listingExpiryDays || 30));
+  const nowIso = new Date().toISOString();
 
+  // Full publish path: clear feed lock, reset lifecycle timers (esp. PENDING_REAPPROVAL / re-list)
   const { data: updated } = await supabase
     .from('listings')
     .update({
       status: 'PUBLISHED',
-      published_at: new Date().toISOString(),
+      published_at: listing.published_at || nowIso,
+      renewed_at: nowIso,
       expires_at: expires.toISOString(),
+      still_available_requested_at: null,
+      lifecycle_reminder_15_sent_at: null,
+      lifecycle_reminder_20_sent_at: null,
+      lifecycle_reminder_25_sent_at: null,
+      feed_locked_at: null,
+      feed_locked_by_connection_id: null,
+      active_connection_id: null,
+      unavailable_at: null,
+      unavailable_reason: null,
+      rejection_reason: null,
     })
     .eq('id', listingId)
     .select('*')
@@ -134,7 +147,7 @@ async function approveListing(listingId, adminId, { note } = {}) {
     sellerId: updated.seller_id,
     listingId: updated.id,
   });
-  await logAction(adminId, 'LISTING_APPROVE', 'listing', listingId, { note });
+  await logAction(adminId, 'LISTING_APPROVE', 'listing', listingId, { note, previousStatus: listing.status });
   return { ok: true, listing: mapped };
 }
 

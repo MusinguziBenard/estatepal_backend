@@ -12,7 +12,14 @@ const router = Router();
 router.post(
   '/',
   requireAuth,
-  validate(z.object({ nationalIdImage: z.string().min(10), nationalIdName: z.string().min(2).optional() })),
+  // Accept standard phone photos (JPEG/PNG/WebP data URLs or https). No dimension/glare checks —
+  // admin reviews the photo visually during approval.
+  validate(
+    z.object({
+      nationalIdImage: z.string().min(10),
+      nationalIdName: z.string().min(1).max(120).optional(),
+    })
+  ),
   asyncHandler(async (req, res) => {
     res.json(await auth.submitIdentity(req.user.id, req.body));
   })

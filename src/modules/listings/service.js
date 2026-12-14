@@ -293,19 +293,36 @@ async function expressInterest(listingId, userId) {
 
 async function resolveImages(draftImages, userId) {
   const images = [];
+  const errors = [];
   for (const img of draftImages || []) {
-    if (typeof img === 'string' && (img.startsWith('data:') || img.startsWith('https://'))) {
+    if (typeof img !== 'string' || !img) continue;
+    // Accept data URLs (JPEG/PNG/WebP) and already-hosted HTTPS URLs — no dimension/glare checks
+    if (img.startsWith('https://') || img.startsWith('http://')) {
+      images.push(img);
+      continue;
+    }
+    if (img.startsWith('data:')) {
       try {
-        if (img.startsWith('https://')) {
-          images.push(img);
-        } else {
-          const url = await uploadImage(img, { folder: `estatepal/listings` });
-          images.push(url);
+        // Strip data URL header; accept image/jpeg, image/png, image/webp, image/*
+        const b64 = img.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+        const buf = Buffer.from(b64, 'base64');
+        if (!buf.length) {
+          errors.push('empty image');
+          continue;
         }
+        const url = await uploadImage(buf, { folder: 'estatepal/listings' });
+        if (url) images.push(url);
       } catch (err) {
         console.warn('[listings] image upload failed', err.message);
+        errors.push(err.message || 'upload failed');
       }
+      continue;
     }
+  }
+  if (images.length === 0 && errors.length > 0) {
+    throw validation(
+      'Photo upload failed. Please use a standard phone photo (JPEG, PNG, or WebP) and try again.'
+    );
   }
   return images;
 }
@@ -575,15 +592,15 @@ async function markUnavailable(listingId, userId, { reason = 'SOLD' } = {}) {
   return mapListing(updated, { isUnlocked: true, isOwner: true });
 }
 
-/** Owner confirms still available → flags for admin renewal */
+/** Owner confirms still available → flags for admin renewal (extends 30-day window after admin renew) */
 async function confirmStillAvailable(listingId, userId) {
   const { data: listing } = await supabase.from('listings').select('*').eq('id', listingId).maybeSingle();
   if (!listing) throw notFound('Listing not found');
   if (listing.seller_id !== userId) throw forbidden('Only the owner can confirm availability');
-  if (!['PUBLISHED', 'IN_DEAL'].includes(listing.status) && listing.status !== 'PUBLISHED') {
-    // allow PUBLISHED primarily
-  }
   if (listing.unavailable_at) throw conflict('Listing is unavailable');
+  if (!['PUBLISHED', 'IN_DEAL', 'EXPIRED'].includes(listing.status)) {
+    throw conflict('Only active or recently expired listings can be confirmed as still available');
+  }
 
   const { data: updated, error } = await supabase
     .from('listings')
