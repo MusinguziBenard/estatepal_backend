@@ -4,6 +4,8 @@ const { notFound, validation, conflict } = require('../../utils/errors');
 const { emit, EVENTS } = require('../../events/bus');
 const { mapListing } = require('../../utils/mappers');
 
+const CHAT_WINDOW_DAYS = 7;
+
 async function submitProof({ referenceCode, transactionId, payerPhone }, userId) {
   if (!referenceCode || !transactionId || String(transactionId).trim().length < 4) {
     throw validation('Reference and transaction ID required');
@@ -11,7 +13,6 @@ async function submitProof({ referenceCode, transactionId, payerPhone }, userId)
   const ref = String(referenceCode).trim().toUpperCase();
   const txn = String(transactionId).trim();
 
-  // Listing fee
   if (ref.startsWith('LST')) {
     const { data: listing } = await supabase
       .from('listings')
@@ -51,7 +52,6 @@ async function submitProof({ referenceCode, transactionId, payerPhone }, userId)
     return { ok: true };
   }
 
-  // Connection fee
   if (ref.startsWith('CON')) {
     const { data: conn } = await supabase
       .from('connections')
@@ -62,6 +62,16 @@ async function submitProof({ referenceCode, transactionId, payerPhone }, userId)
     if (conn.requester_id !== userId) throw validation('Not your request');
     if (!['AWAITING_PAYMENT', 'PROOF_SUBMITTED'].includes(conn.status)) {
       throw conflict('Request is not awaiting payment');
+    }
+
+    // Block if listing already has an active paid lock
+    const { data: listing } = await supabase
+      .from('listings')
+      .select('id, status, feed_locked_at, active_connection_id')
+      .eq('id', conn.listing_id)
+      .maybeSingle();
+    if (listing?.feed_locked_at && listing.active_connection_id && listing.active_connection_id !== conn.id) {
+      throw conflict('This property is currently connected with another buyer.');
     }
 
     await supabase.from('payment_proofs').insert({
@@ -93,12 +103,9 @@ async function submitProof({ referenceCode, transactionId, payerPhone }, userId)
     return { ok: true };
   }
 
-  throw notFound('Unknown reference');
+  throw validation('Unknown reference type');
 }
 
-/**
- * Admin: verify a payment proof → publish listing or unlock connection.
- */
 async function verifyProof(proofId, adminId, { approve = true, note } = {}) {
   const { data: proof } = await supabase.from('payment_proofs').select('*').eq('id', proofId).maybeSingle();
   if (!proof) throw notFound('Proof not found');
@@ -136,14 +143,21 @@ async function verifyProof(proofId, adminId, { approve = true, note } = {}) {
 
   if (proof.kind === 'LISTING' && proof.listing_id) {
     const expires = new Date();
-    expires.setDate(expires.getDate() + config.listingExpiryDays);
+    expires.setDate(expires.getDate() + (config.listingExpiryDays || 30));
 
     const { data: listing } = await supabase
       .from('listings')
       .update({
         status: 'PUBLISHED',
         published_at: new Date().toISOString(),
+        renewed_at: new Date().toISOString(),
         expires_at: expires.toISOString(),
+        still_available_requested_at: null,
+        lifecycle_reminder_15_sent_at: null,
+        lifecycle_reminder_20_sent_at: null,
+        lifecycle_reminder_25_sent_at: null,
+        feed_locked_at: null,
+        active_connection_id: null,
       })
       .eq('id', proof.listing_id)
       .select('*')
@@ -164,27 +178,69 @@ async function verifyProof(proofId, adminId, { approve = true, note } = {}) {
   }
 
   if (proof.kind === 'CONNECTION' && proof.connection_id) {
+    const now = new Date();
+    const chatExpires = new Date(now);
+    chatExpires.setDate(chatExpires.getDate() + CHAT_WINDOW_DAYS);
+
     const { data: conn } = await supabase
       .from('connections')
-      .update({ status: 'UNLOCKED' })
+      .update({
+        status: 'UNLOCKED',
+        unlocked_at: now.toISOString(),
+        chat_expires_at: chatExpires.toISOString(),
+        feed_lock_reminded_at: null,
+        failed_at: null,
+        failed_by: null,
+        fail_reason: null,
+      })
       .eq('id', proof.connection_id)
       .select('*')
       .single();
 
     let sellerId = null;
     if (conn?.listing_id) {
+      // Hide from public feed immediately (paid connection lock)
       const { data: listingRow } = await supabase
         .from('listings')
-        .select('seller_id')
+        .update({
+          status: 'IN_DEAL',
+          feed_locked_at: now.toISOString(),
+          feed_locked_by_connection_id: conn.id,
+          active_connection_id: conn.id,
+        })
         .eq('id', conn.listing_id)
-        .maybeSingle();
+        .select('seller_id, title')
+        .single();
       sellerId = listingRow?.seller_id || null;
+
+      // Ensure chat thread exists with expiry
+      const { data: existingThread } = await supabase
+        .from('chat_threads')
+        .select('id')
+        .eq('connection_id', conn.id)
+        .maybeSingle();
+      if (!existingThread) {
+        await supabase.from('chat_threads').insert({
+          listing_id: conn.listing_id,
+          connection_id: conn.id,
+          buyer_id: conn.requester_id,
+          seller_id: sellerId,
+          expires_at: chatExpires.toISOString(),
+        });
+      } else {
+        await supabase
+          .from('chat_threads')
+          .update({ expires_at: chatExpires.toISOString(), closed_at: null, closed_reason: null })
+          .eq('id', existingThread.id);
+      }
     }
+
     emit(EVENTS.CONNECTION_UNLOCKED, {
       connectionId: conn.id,
       listingId: conn.listing_id,
       requesterId: conn.requester_id,
       sellerId,
+      chatExpiresAt: chatExpires.toISOString(),
     });
     emit(EVENTS.PAYMENT_VERIFIED, {
       kind: 'CONNECTION',
@@ -197,4 +253,4 @@ async function verifyProof(proofId, adminId, { approve = true, note } = {}) {
   return { ok: true, status: 'VERIFIED' };
 }
 
-module.exports = { submitProof, verifyProof };
+module.exports = { submitProof, verifyProof, CHAT_WINDOW_DAYS };

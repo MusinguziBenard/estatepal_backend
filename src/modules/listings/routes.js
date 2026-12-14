@@ -17,7 +17,13 @@ router.get(
       transactionType: req.query.transactionType,
       q: req.query.q,
       sort: req.query.sort,
+      lat: req.query.lat != null ? Number(req.query.lat) : undefined,
+      lng: req.query.lng != null ? Number(req.query.lng) : undefined,
     };
+    // Default near-you when client sends coordinates and no explicit sort
+    if ((filters.sort == null || filters.sort === '' || filters.sort === 'near') && filters.lat != null && filters.lng != null) {
+      filters.sort = 'near';
+    }
     const result = await listings.list(filters, req.query.cursor, req.user?.id);
     res.json(result);
   })
@@ -77,7 +83,6 @@ router.post(
   })
 );
 
-/** Owner marks sold / leased / unavailable — removes from feed permanently (for owner) */
 router.post(
   '/:id/mark-unavailable',
   requireAuth,
@@ -92,7 +97,15 @@ router.post(
   })
 );
 
-/** Owner edit within 2 hours of posting */
+router.post(
+  '/:id/still-available',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const item = await listings.confirmStillAvailable(req.params.id, req.user.id);
+    res.json(item);
+  })
+);
+
 router.patch(
   '/:id',
   requireAuth,
@@ -103,6 +116,7 @@ router.patch(
         description: z.string().max(4000).nullable().optional(),
         acreage: z.number().positive().or(z.string()).optional(),
         unitPrice: z.number().positive().or(z.string()).optional(),
+        advertisedValueUGX: z.number().positive().or(z.string()).optional(),
         leaseYears: z.number().nullable().or(z.string()).optional(),
         caneAgeMonths: z.number().nullable().or(z.string()).optional(),
         harvests: z.number().nullable().or(z.string()).optional(),
@@ -125,6 +139,7 @@ router.patch(
     const body = { ...req.body };
     if (body.acreage != null) body.acreage = Number(body.acreage);
     if (body.unitPrice != null) body.unitPrice = Number(body.unitPrice);
+    if (body.advertisedValueUGX != null) body.advertisedValueUGX = Number(body.advertisedValueUGX);
     if (body.leaseYears != null) body.leaseYears = Number(body.leaseYears);
     if (body.caneAgeMonths != null) body.caneAgeMonths = Number(body.caneAgeMonths);
     if (body.harvests != null) body.harvests = Number(body.harvests);
@@ -140,22 +155,25 @@ router.post(
     z.object({
       title: z.string().min(3),
       description: z.string().max(4000).optional().or(z.literal('')).optional(),
-      category: z.enum(['LAND', 'SUGARCANE_PLANTATION']),
-      transactionType: z.enum(['SALE', 'LEASE']),
-      acreage: z.number().positive().or(z.string()),
-      unitPrice: z.number().positive().or(z.string()),
+      category: z.enum(['LAND', 'SUGARCANE_PLANTATION', 'OTHER']),
+      transactionType: z.enum(['SALE', 'LEASE']).default('SALE'),
+      acreage: z.number().positive().or(z.string()).optional(),
+      unitPrice: z.number().positive().or(z.string()).optional(),
+      advertisedValueUGX: z.number().positive().or(z.string()).optional(),
       leaseYears: z.number().optional().or(z.string().optional()),
       caneAgeMonths: z.number().optional().or(z.string().optional()),
       harvests: z.number().optional().or(z.string().optional()),
       district: z.string().min(1),
-      subcounty: z.string().min(1),
+      subcounty: z.string().min(1).optional(),
       customLocation: z.string().optional(),
-      gps: z.object({
-        latitude: z.number().min(-90).max(90),
-        longitude: z.number().min(-180).max(180),
-      }),
+      gps: z
+        .object({
+          latitude: z.number().min(-90).max(90),
+          longitude: z.number().min(-180).max(180),
+        })
+        .optional(),
       package: z.enum(['STANDARD', 'PREMIUM']).default('STANDARD'),
-      ownership: z.enum(['OWNER', 'BROKER']),
+      ownership: z.enum(['OWNER', 'BROKER']).default('OWNER'),
       images: z.array(z.string()).min(1).max(5),
       phone: z.string().min(10),
       whatsapp: z.string().optional(),
@@ -164,12 +182,14 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = {
       ...req.body,
-      acreage: Number(req.body.acreage),
-      unitPrice: Number(req.body.unitPrice),
+      acreage: req.body.acreage != null ? Number(req.body.acreage) : undefined,
+      unitPrice: req.body.unitPrice != null ? Number(req.body.unitPrice) : undefined,
+      advertisedValueUGX: req.body.advertisedValueUGX != null ? Number(req.body.advertisedValueUGX) : undefined,
       leaseYears: req.body.leaseYears != null ? Number(req.body.leaseYears) : undefined,
       caneAgeMonths: req.body.caneAgeMonths != null ? Number(req.body.caneAgeMonths) : undefined,
       harvests: req.body.harvests != null ? Number(req.body.harvests) : undefined,
       description: req.body.description || undefined,
+      subcounty: req.body.subcounty || req.body.district,
     };
     const created = await listings.create(body, req.user.id);
     res.status(201).json(created);

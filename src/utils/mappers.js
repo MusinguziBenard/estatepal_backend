@@ -77,6 +77,10 @@ function mapListing(row, opts = {}) {
     interests: row.interests_count ?? 0,
     interestsCount: row.interests_count ?? 0,
     unavailableAt: row.unavailable_at || undefined,
+    feedLockedAt: row.feed_locked_at || undefined,
+    expiresAt: row.expires_at || undefined,
+    renewedAt: row.renewed_at || undefined,
+    stillAvailableRequestedAt: row.still_available_requested_at || undefined,
     unavailableReason: row.unavailable_reason || undefined,
     publishedAt: row.published_at || undefined,
     createdAt: row.created_at || undefined,
@@ -91,12 +95,15 @@ function mapListing(row, opts = {}) {
           false,
   };
 
-  // Owner edit window: 2 hours from created_at
   if (opts.isOwner && row.created_at && !row.unavailable_at) {
     const created = new Date(row.created_at).getTime();
     const windowMs = 2 * 60 * 60 * 1000;
-    listing.canOwnerEdit = Date.now() - created <= windowMs &&
-      !['REJECTED', 'EXPIRED', 'SOLD', 'LEASED', 'UNAVAILABLE'].includes(row.status);
+    const pending = ['AWAITING_PAYMENT', 'PROOF_SUBMITTED', 'UNDER_REVIEW'].includes(row.status);
+    const within = Date.now() - created <= windowMs;
+    listing.canOwnerEdit = !!row.owner_edit_unlocked_by_admin || (pending && within);
+    listing.editWindowEndsAt = pending
+      ? new Date(created + windowMs).toISOString()
+      : undefined;
   }
 
   if (isUnlocked && row.contact_phone) {
@@ -121,6 +128,9 @@ function mapConnection(row, direction, listingTitle) {
     requesterName: direction === 'SENT' ? 'You' : (row.requester_name || 'Buyer'),
     requesterPhone: row.requester_phone || '',
     createdAt: row.created_at,
+    unlockedAt: row.unlocked_at || undefined,
+    chatExpiresAt: row.chat_expires_at || undefined,
+    failedAt: row.failed_at || undefined,
     direction,
   };
 }

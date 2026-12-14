@@ -110,7 +110,7 @@ async function approveListing(listingId, adminId, { note } = {}) {
   }
 
   // Direct approve (e.g. under review)
-  if (!['PROOF_SUBMITTED', 'UNDER_REVIEW', 'AWAITING_PAYMENT'].includes(listing.status)) {
+  if (!['PROOF_SUBMITTED', 'UNDER_REVIEW', 'AWAITING_PAYMENT', 'PENDING_REAPPROVAL', 'EXPIRED', 'IN_DEAL'].includes(listing.status)) {
     throw conflict(`Cannot approve from status ${listing.status}`);
   }
 
@@ -570,6 +570,10 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
   if (conn.status === 'UNLOCKED') return { ok: true, connection: conn, already: true };
   if (conn.status === 'REJECTED') throw conflict('Connection was rejected');
 
+  const now = new Date();
+  const chatExpires = new Date(now);
+  chatExpires.setDate(chatExpires.getDate() + 7);
+
   let listingTitle = '';
   let sellerId = null;
   if (conn.listing_id) {
@@ -580,11 +584,27 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
       .maybeSingle();
     listingTitle = listing?.title || '';
     sellerId = listing?.seller_id || null;
+
+    // Paid connect lock: hide from feed
+    await supabase
+      .from('listings')
+      .update({
+        status: 'IN_DEAL',
+        feed_locked_at: now.toISOString(),
+        feed_locked_by_connection_id: connectionId,
+        active_connection_id: connectionId,
+      })
+      .eq('id', conn.listing_id);
   }
 
   const { data: updated, error: upErr } = await supabase
     .from('connections')
-    .update({ status: 'UNLOCKED' })
+    .update({
+      status: 'UNLOCKED',
+      unlocked_at: now.toISOString(),
+      chat_expires_at: chatExpires.toISOString(),
+      feed_lock_reminded_at: null,
+    })
     .eq('id', connectionId)
     .select('*')
     .single();
@@ -595,11 +615,34 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
     .update({
       status: 'VERIFIED',
       reviewed_by: adminId,
-      reviewed_at: new Date().toISOString(),
+      reviewed_at: now.toISOString(),
       note: note || 'Unlocked by admin',
     })
     .eq('connection_id', connectionId)
     .eq('status', 'PENDING');
+
+  // Chat thread
+  if (conn.listing_id && sellerId) {
+    const { data: th } = await supabase
+      .from('chat_threads')
+      .select('id')
+      .eq('connection_id', connectionId)
+      .maybeSingle();
+    if (!th) {
+      await supabase.from('chat_threads').insert({
+        listing_id: conn.listing_id,
+        connection_id: connectionId,
+        buyer_id: conn.requester_id,
+        seller_id: sellerId,
+        expires_at: chatExpires.toISOString(),
+      });
+    } else {
+      await supabase
+        .from('chat_threads')
+        .update({ expires_at: chatExpires.toISOString(), closed_at: null })
+        .eq('id', th.id);
+    }
+  }
 
   await logAction(adminId, 'CONNECTION_UNLOCK', 'connection', connectionId, { note });
   emit(EVENTS.CONNECTION_UNLOCKED, {
@@ -608,7 +651,7 @@ async function unlockConnection(connectionId, adminId, { note } = {}) {
     requesterId: conn.requester_id,
     sellerId,
     listingTitle,
-    kind: 'CONNECTION',
+    chatExpiresAt: chatExpires.toISOString(),
   });
 
   return { ok: true, connection: updated };
@@ -649,6 +692,88 @@ async function rejectConnection(connectionId, adminId, { reason } = {}) {
   return { ok: true, connection: updated };
 }
 
+
+async function renewListing(listingId, adminId, { days } = {}) {
+  const { data: listing } = await supabase.from('listings').select('*').eq('id', listingId).maybeSingle();
+  if (!listing) throw notFound('Listing not found');
+  const n = Number(days) > 0 ? Number(days) : (config.listingExpiryDays || 30);
+  const expires = new Date();
+  expires.setDate(expires.getDate() + n);
+  const { data: updated, error } = await supabase
+    .from('listings')
+    .update({
+      status: 'PUBLISHED',
+      renewed_at: new Date().toISOString(),
+      published_at: listing.published_at || new Date().toISOString(),
+      expires_at: expires.toISOString(),
+      still_available_requested_at: null,
+      lifecycle_reminder_15_sent_at: null,
+      lifecycle_reminder_20_sent_at: null,
+      lifecycle_reminder_25_sent_at: null,
+      unavailable_at: null,
+      unavailable_reason: null,
+      feed_locked_at: null,
+      active_connection_id: null,
+    })
+    .eq('id', listingId)
+    .select('*')
+    .single();
+  if (error) throw error;
+  await logAction(adminId, 'LISTING_RENEW', 'listing', listingId, { days: n });
+  emit(EVENTS.LISTING_APPROVED, {
+    listing: mapListing(updated, { isUnlocked: true, isOwner: true }),
+    sellerId: updated.seller_id,
+    listingId,
+  });
+  return mapListing(updated, { isUnlocked: true, isOwner: true });
+}
+
+async function unlockOwnerEdit(listingId, adminId) {
+  const { data: listing } = await supabase.from('listings').select('*').eq('id', listingId).maybeSingle();
+  if (!listing) throw notFound('Listing not found');
+  const { data: updated, error } = await supabase
+    .from('listings')
+    .update({ owner_edit_unlocked_by_admin: true })
+    .eq('id', listingId)
+    .select('*')
+    .single();
+  if (error) throw error;
+  await logAction(adminId, 'OWNER_EDIT_UNLOCK', 'listing', listingId, {});
+  return mapListing(updated, { isUnlocked: true, isOwner: true });
+}
+
+async function unpublishListing(listingId, adminId, { reason } = {}) {
+  const { data: listing } = await supabase.from('listings').select('*').eq('id', listingId).maybeSingle();
+  if (!listing) throw notFound('Listing not found');
+  const { data: updated, error } = await supabase
+    .from('listings')
+    .update({
+      status: 'UNDER_REVIEW',
+      feed_locked_at: null,
+      active_connection_id: null,
+    })
+    .eq('id', listingId)
+    .select('*')
+    .single();
+  if (error) throw error;
+  await logAction(adminId, 'LISTING_UNPUBLISH', 'listing', listingId, { reason });
+  emit(EVENTS.LISTING_UPDATED, { listingId, sellerId: listing.seller_id });
+  return mapListing(updated, { isUnlocked: true, isOwner: true });
+}
+
+async function broadcastPush(adminId, { title, body, data }) {
+  if (!title || !body) throw validation('title and body are required');
+  await logAction(adminId, 'ADMIN_BROADCAST', 'system', null, { title, body });
+  emit(EVENTS.ADMIN_BROADCAST, { title: String(title).slice(0, 80), body: String(body).slice(0, 200), data: data || {} });
+  return { ok: true };
+}
+
+async function adminMarkConnectionFailed(connectionId, adminId, { reason } = {}) {
+  const connections = require('../connections/service');
+  return connections.markFailed(connectionId, adminId, { reason, isAdmin: true });
+}
+
+
 module.exports = {
   dashboard,
   listPendingProofs,
@@ -668,4 +793,9 @@ module.exports = {
   listConnections,
   unlockConnection,
   rejectConnection,
+  renewListing,
+  unlockOwnerEdit,
+  unpublishListing,
+  broadcastPush,
+  adminMarkConnectionFailed,
 };

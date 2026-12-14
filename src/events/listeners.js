@@ -459,12 +459,104 @@ function registerListeners() {
     });
   });
 
+  // ── Connection lock / 6h / failed ──
+  on(EVENTS.CONNECTION_SIX_HOUR_REMINDER, async (e) => {
+    if (e.sellerId) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Check in on your buyer',
+        body: e.title
+          ? `It has been 6 hours since someone connected on "${String(e.title).slice(0, 28)}". Are they responsive?`
+          : 'It has been 6 hours since a buyer connected. Confirm they are serious, or mark the connection failed.',
+        data: { type: 'CONNECTION_SIX_HOUR', listingId: e.listingId, connectionId: e.connectionId },
+      });
+    }
+    if (e.requesterId) {
+      const tokens = await tokensForUsers([e.requesterId]);
+      await notify(tokens, {
+        title: 'Please respond promptly',
+        body: 'The seller expects a serious, responsive conversation. Reply in the in-app chat.',
+        data: { type: 'CONNECTION_SIX_HOUR', listingId: e.listingId, connectionId: e.connectionId },
+      });
+    }
+  });
+
+  on(EVENTS.CONNECTION_FAILED, async (e) => {
+    if (e.requesterId) {
+      const tokens = await tokensForUsers([e.requesterId]);
+      await notify(tokens, {
+        title: 'Connection ended',
+        body: 'The seller marked this connection as unsuccessful. Your chat stays open until its window ends.',
+        data: { type: 'CONNECTION_FAILED', listingId: e.listingId, connectionId: e.connectionId },
+      });
+    }
+    if (e.sellerId) {
+      const tokens = await tokensForUsers([e.sellerId]);
+      await notify(tokens, {
+        title: 'Connection marked failed',
+        body: 'Your listing is with admin for re-approval before it can appear in the feed again.',
+        data: { type: 'CONNECTION_FAILED', listingId: e.listingId },
+      });
+    }
+    const admins = await adminUserIds();
+    const tokens = await tokensForUsers(admins);
+    await notify(tokens, {
+      title: 'Listing needs re-approval',
+      body: 'A connection was marked failed. Review and re-approve the listing to put it back in the feed.',
+      data: { type: 'PENDING_REAPPROVAL', listingId: e.listingId },
+    });
+  });
+
+  on(EVENTS.LISTING_STILL_AVAILABLE, async (e) => {
+    const admins = await adminUserIds();
+    const tokens = await tokensForUsers(admins);
+    await notify(tokens, {
+      title: 'Owner confirmed still available',
+      body: e.title ? `"${String(e.title).slice(0, 36)}" — renew feed time?` : 'A seller confirmed their listing is still available.',
+      data: { type: 'STILL_AVAILABLE', listingId: e.listingId },
+    });
+  });
+
+  on(EVENTS.LISTING_LIFECYCLE_REMINDER, async (e) => {
+    if (!e.sellerId) return;
+    const tokens = await tokensForUsers([e.sellerId]);
+    const day = e.day || 15;
+    await notify(tokens, {
+      title: day >= 25 ? 'Last days on the feed' : 'Is this still available?',
+      body: e.title
+        ? `"${String(e.title).slice(0, 32)}" — day ${day}. Confirm still available in the app so admin can renew.`
+        : `Day ${day}: confirm your listing is still available so it can stay on the feed.`,
+      data: { type: 'LIFECYCLE_REMINDER', listingId: e.listingId, day },
+    });
+  });
+
+  on(EVENTS.LISTING_EXPIRED, async (e) => {
+    if (!e.sellerId) return;
+    const tokens = await tokensForUsers([e.sellerId]);
+    await notify(tokens, {
+      title: 'Listing removed from feed',
+      body: e.title
+        ? `"${String(e.title).slice(0, 36)}" reached the end of its feed period.`
+        : 'Your listing was removed from the public feed after 30 days.',
+      data: { type: 'LISTING_EXPIRED', listingId: e.listingId },
+    });
+  });
+
+  on(EVENTS.ADMIN_BROADCAST, async (e) => {
+    const all = await allTokens();
+    await notify(all, {
+      title: e.title || 'EstatePal',
+      body: e.body || '',
+      data: { type: 'ADMIN_BROADCAST', ...(e.data || {}) },
+    });
+  });
+
   // Wildcard debug in development
   if (process.env.NODE_ENV !== 'production') {
     on('*', (e) => console.log(`[event] ${e.event}`, e.listingId || e.reference || e.threadId || ''));
   }
 
-  console.log('[events] listeners registered (v5 engagement + massive push)');
+  console.log('[events] listeners registered (v6 marketplace)');
 }
 
 module.exports = { registerListeners };

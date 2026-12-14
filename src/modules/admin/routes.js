@@ -207,4 +207,44 @@ router.post(
   })
 );
 
+
+router.post(
+  '/listings/:id/renew',
+  validate(z.object({ days: z.number().optional() }).partial()),
+  asyncHandler(async (req, res) => {
+    res.json(await admin.renewListing(req.params.id, req.user.id, req.body || {}));
+  })
+);
+
+router.post(
+  '/listings/:id/unpublish',
+  validate(z.object({ reason: z.string().optional() }).partial()),
+  asyncHandler(async (req, res) => {
+    res.json(await admin.unpublishListing(req.params.id, req.user.id, req.body || {}));
+  })
+);
+
+router.post(
+  '/listings/:id/unlock-edit',
+  asyncHandler(async (req, res) => {
+    res.json(await admin.unlockOwnerEdit(req.params.id, req.user.id));
+  })
+);
+
+router.post(
+  '/broadcast',
+  validate(z.object({ title: z.string().min(1).max(80), body: z.string().min(1).max(200), data: z.record(z.any()).optional() })),
+  asyncHandler(async (req, res) => {
+    res.json(await admin.broadcastPush(req.user.id, req.body));
+  })
+);
+
+router.post(
+  '/connections/:id/mark-failed',
+  validate(z.object({ reason: z.string().optional() }).partial()),
+  asyncHandler(async (req, res) => {
+    res.json(await admin.adminMarkConnectionFailed(req.params.id, req.user.id, req.body || {}));
+  })
+);
+
 module.exports = router;

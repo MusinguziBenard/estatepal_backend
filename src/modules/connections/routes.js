@@ -35,4 +35,17 @@ router.get(
   })
 );
 
+router.post(
+  '/:id/mark-failed',
+  requireAuth,
+  validate(z.object({ reason: z.string().max(200).optional() }).partial()),
+  asyncHandler(async (req, res) => {
+    const result = await connections.markFailed(req.params.id, req.user.id, {
+      reason: req.body?.reason,
+      isAdmin: req.user.role === 'admin',
+    });
+    res.json(result);
+  })
+);
+
 module.exports = router;

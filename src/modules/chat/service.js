@@ -158,6 +158,13 @@ async function sendMessage(threadId, userId, body) {
   if (thread.closed_at) {
     throw conflict('This chat is closed. The property is no longer available.');
   }
+  if (thread.expires_at && new Date(thread.expires_at).getTime() < Date.now()) {
+    await supabase
+      .from('chat_threads')
+      .update({ closed_at: new Date().toISOString(), closed_reason: 'CHAT_WINDOW_EXPIRED' })
+      .eq('id', threadId);
+    throw conflict('This chat window has expired (7 days).');
+  }
   const { data: listing } = await supabase
     .from('listings')
     .select('id, status, unavailable_at, title')

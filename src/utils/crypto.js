@@ -28,10 +28,22 @@ function generateOtp() {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
 
-function reference(prefix, seq) {
-  const n = String(seq).padStart(6, '0');
+/**
+ * Unique listing/connection reference.
+ * Format: PREFIX-YYYY-XXXXXXXX (8 hex chars) — avoids sequential collisions
+ * that caused listings_reference_key unique violations under concurrent creates.
+ */
+function reference(prefix, _seqIgnored) {
   const year = new Date().getFullYear();
-  return `${prefix}-${year}-${n}`;
+  const suffix = crypto.randomBytes(4).toString('hex').toUpperCase();
+  return `${prefix}-${year}-${suffix}`;
+}
+
+/** Extra entropy helper if a rare collision still occurs */
+function referenceRetry(prefix) {
+  const year = new Date().getFullYear();
+  const suffix = crypto.randomBytes(6).toString('hex').toUpperCase();
+  return `${prefix}-${year}-${suffix}`;
 }
 
 module.exports = {
@@ -40,6 +52,7 @@ module.exports = {
   generateOtp,
   generateEmailCode,
   reference,
+  referenceRetry,
   hashPassword,
   comparePassword,
 };
