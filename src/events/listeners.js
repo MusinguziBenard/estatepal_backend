@@ -182,11 +182,13 @@ function registerListeners() {
 
     // Broadcast to ALL users — teaser so they stay engaged
     if (!(await recentlyPushed(key, 5))) {
+      const cover = await listingCover(listing.id || e.listingId, listing);
       const all = await allTokens();
       await notify(all, {
         title: `New ${cat} coming soon 📍 ${district}`,
         body: 'A property is under review. Stay ready — it may appear on the feed shortly.',
         data: { type: 'LISTING_TEASER', listingId: listing.id || e.listingId, district },
+        imageUrl: cover,
       });
       await logPush(key);
     }
@@ -224,11 +226,13 @@ function registerListeners() {
     const district = shortDistrict(listing.district);
     broadcast('public', 'listing:under_review', { listingId: listing.id || e.listingId });
     broadcastUsers([e.sellerId], 'listing:status', { listingId: listing.id || e.listingId, status: 'UNDER_REVIEW' });
+    const cover = await listingCover(listing.id || e.listingId, listing);
     const all = await allTokens();
     await notify(all, {
       title: `${cat} under review · ${district}`,
       body: 'Admin is verifying this property. It could go live any moment — stay tuned.',
       data: { type: 'LISTING_UNDER_REVIEW', listingId: listing.id || e.listingId, district },
+      imageUrl: cover,
     });
   });
 
@@ -255,6 +259,7 @@ function registerListeners() {
         title: 'Your listing is live 🎉',
         body: `"${title}" is now visible to buyers across Uganda.`,
         data: { type: 'LISTING_PUBLISHED', listingId: listing.id || e.listingId },
+        imageUrl: cover,
       });
     }
 
@@ -269,6 +274,7 @@ function registerListeners() {
         district,
         category: listing.category,
       },
+      imageUrl: cover,
     });
   });
 
