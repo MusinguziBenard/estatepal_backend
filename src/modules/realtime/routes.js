@@ -29,13 +29,24 @@ router.get(
       // channel name for a single listing's live updates: "lst_<listingId>"
       listingChannelPrefix: 'lst_',
       events: {
-        public: ['listing:published', 'listing:updated'],
+        public: [
+          'listing:published',
+          'listing:updated',
+          'listing:created',
+          'listing:under_review',
+          'listing:unavailable',
+        ],
         user: [
           'identity:status',
           'listing:status',
+          'listing:updated',
           'connection:new',
+          'connection:updated',
           'connection:unlocked',
           'payment:verified',
+          'payment:rejected',
+          'chat:message',
+          'chat:updated',
         ],
         admin: ['identity:pending', 'listing:created', 'payment:proof'],
       },

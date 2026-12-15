@@ -37,8 +37,21 @@ const { tokensForUsers, allTokens, adminUserIds } = require('../services/tokens'
 const { publish } = require('../services/realtime');
 const { supabase } = require('../db/supabase');
 
+/**
+ * Realtime signal. Always called BEFORE any push/DB work in a listener so a slow or
+ * failing push can never delay or drop the live update. Never throws.
+ */
 function broadcast(room, event, data) {
-  publish(room, event, data);
+  try {
+    publish(room, event, data);
+  } catch (err) {
+    console.warn('[realtime] publish failed', err?.message || err);
+  }
+}
+
+/** Same signal to several user channels (skips empty ids, de-duplicates). */
+function broadcastUsers(ids, event, data) {
+  [...new Set((ids || []).filter(Boolean))].forEach((id) => broadcast(`user:${id}`, event, data));
 }
 
 /** Best-effort dedupe: skip if same event_key was pushed in the last `minutes`. */
@@ -154,6 +167,9 @@ function registerListeners() {
     const district = shortDistrict(listing.district);
     const key = `listing.created:${listing.id || e.listingId}`;
 
+    broadcast('public', 'listing:created', { listingId: listing.id || e.listingId, district });
+    broadcastUsers([e.sellerId], 'listing:status', { listingId: listing.id || e.listingId, status: 'PENDING' });
+
     // Notify seller
     if (e.sellerId) {
       const tokens = await tokensForUsers([e.sellerId]);
@@ -174,12 +190,11 @@ function registerListeners() {
       });
       await logPush(key);
     }
-
-    broadcast('public', 'listing:created', { listingId: listing.id || e.listingId, district });
   });
 
   on(EVENTS.LISTING_PROOF_SUBMITTED, async (e) => {
     broadcast('admin', 'payment:proof', { kind: 'LISTING', reference: e.reference });
+    broadcastUsers([e.userId, e.sellerId], 'listing:status', { listingId: e.listingId, status: 'PROOF_SUBMITTED' });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -207,13 +222,14 @@ function registerListeners() {
     const listing = e.listing || {};
     const cat = categoryLabel(listing.category);
     const district = shortDistrict(listing.district);
+    broadcast('public', 'listing:under_review', { listingId: listing.id || e.listingId });
+    broadcastUsers([e.sellerId], 'listing:status', { listingId: listing.id || e.listingId, status: 'UNDER_REVIEW' });
     const all = await allTokens();
     await notify(all, {
       title: `${cat} under review · ${district}`,
       body: 'Admin is verifying this property. It could go live any moment — stay tuned.',
       data: { type: 'LISTING_UNDER_REVIEW', listingId: listing.id || e.listingId, district },
     });
-    broadcast('public', 'listing:under_review', { listingId: listing.id || e.listingId });
   });
 
   // Published → big fan-out to everyone
@@ -222,6 +238,14 @@ function registerListeners() {
     const cat = categoryLabel(listing.category);
     const district = shortDistrict(listing.district);
     const title = listing.title ? String(listing.title).slice(0, 40) : cat;
+
+    broadcast('public', 'listing:published', {
+      listingId: listing.id || e.listingId,
+      district,
+      category: listing.category,
+    });
+    broadcastUsers([e.sellerId], 'listing:status', { listingId: listing.id || e.listingId, status: 'APPROVED' });
+
     const cover = await listingCover(listing.id || e.listingId, listing);
 
     // Seller
@@ -246,16 +270,12 @@ function registerListeners() {
         category: listing.category,
       },
     });
-
-    broadcast('public', 'listing:published', {
-      listingId: listing.id || e.listingId,
-      district,
-      category: listing.category,
-    });
   });
 
   on(EVENTS.LISTING_REJECTED, async (e) => {
     if (!e.sellerId) return;
+    broadcastUsers([e.sellerId], 'listing:status', { listingId: e.listingId, status: 'REJECTED' });
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
     const tokens = await tokensForUsers([e.sellerId]);
     await notify(tokens, {
       title: 'Listing needs attention',
@@ -265,6 +285,8 @@ function registerListeners() {
   });
 
   on(EVENTS.LISTING_UPDATED, async (e) => {
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
+    broadcastUsers([e.sellerId], 'listing:updated', { listingId: e.listingId });
     if (e.sellerId && e.byOwner) {
       const tokens = await tokensForUsers([e.sellerId]);
       await notify(tokens, {
@@ -273,12 +295,12 @@ function registerListeners() {
         data: { type: 'LISTING_UPDATED', listingId: e.listingId },
       });
     }
-    broadcast('public', 'listing:updated', { listingId: e.listingId });
   });
 
   // Seller engagement: likes
   on(EVENTS.LISTING_LIKED, async (e) => {
     if (!e.sellerId || e.sellerId === e.userId) return;
+    broadcastUsers([e.sellerId], 'listing:updated', { listingId: e.listingId });
     const key = `listing.liked:${e.listingId}:${e.userId}`;
     if (await recentlyPushed(key, 120)) return;
 
@@ -309,6 +331,7 @@ function registerListeners() {
   // Soft "I'm interested"
   on(EVENTS.LISTING_INTERESTED, async (e) => {
     if (!e.sellerId || e.sellerId === e.userId) return;
+    broadcastUsers([e.sellerId], 'listing:updated', { listingId: e.listingId });
     const key = `listing.interested:${e.listingId}:${e.userId}`;
     if (await recentlyPushed(key, 720)) return;
 
@@ -337,6 +360,7 @@ function registerListeners() {
 
   on(EVENTS.LISTING_MARKED_UNAVAILABLE, async (e) => {
     broadcast('public', 'listing:unavailable', { listingId: e.listingId });
+    broadcastUsers([e.sellerId], 'listing:status', { listingId: e.listingId, status: 'UNAVAILABLE' });
     if (e.sellerId) {
       const tokens = await tokensForUsers([e.sellerId]);
       await notify(tokens, {
@@ -372,6 +396,10 @@ function registerListeners() {
       listingId: e.listingId,
       connectionId: e.connectionId,
     });
+    broadcastUsers([e.requesterId], 'connection:updated', {
+      listingId: e.listingId,
+      connectionId: e.connectionId,
+    });
     const tokens = await tokensForUsers([e.sellerId]);
     await notify(tokens, {
       title: 'New contact request',
@@ -384,6 +412,7 @@ function registerListeners() {
 
   on(EVENTS.CONNECTION_PROOF_SUBMITTED, async (e) => {
     broadcast('admin', 'payment:proof', { kind: 'CONNECTION', reference: e.reference });
+    broadcastUsers([e.userId, e.requesterId], 'connection:updated', { listingId: e.listingId, connectionId: e.connectionId });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -397,6 +426,7 @@ function registerListeners() {
     const payload = { listingId: e.listingId, connectionId: e.connectionId };
     if (e.requesterId) broadcast(`user:${e.requesterId}`, 'connection:unlocked', payload);
     if (e.sellerId) broadcast(`user:${e.sellerId}`, 'connection:unlocked', payload);
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
 
     const title = e.listingTitle || 'this property';
     const cover = await listingCover(e.listingId);
@@ -423,6 +453,7 @@ function registerListeners() {
 
   on(EVENTS.CONNECTION_REJECTED, async (e) => {
     if (!e.requesterId) return;
+    broadcastUsers([e.requesterId], 'connection:updated', { listingId: e.listingId, connectionId: e.connectionId });
     const tokens = await tokensForUsers([e.requesterId]);
     await notify(tokens, {
       title: 'Contact request update',
@@ -434,6 +465,10 @@ function registerListeners() {
   // ── Chat ──
   on(EVENTS.CHAT_MESSAGE, async (e) => {
     if (!e.recipientId || !e.threadId) return;
+    broadcast(`user:${e.recipientId}`, 'chat:message', {
+      threadId: e.threadId,
+      listingId: e.listingId,
+    });
     const tokens = await tokensForUsers([e.recipientId]);
     const preview = e.body ? String(e.body).slice(0, 60) : 'New message';
     await notify(tokens, {
@@ -446,15 +481,12 @@ function registerListeners() {
         connectionId: e.connectionId,
       },
     });
-    broadcast(`user:${e.recipientId}`, 'chat:message', {
-      threadId: e.threadId,
-      listingId: e.listingId,
-    });
   });
 
   on(EVENTS.CHAT_THREAD_CLOSED, async (e) => {
     const ids = [e.buyerId, e.sellerId].filter(Boolean);
     if (!ids.length) return;
+    broadcastUsers(ids, 'chat:updated', { threadId: e.threadId, listingId: e.listingId });
     const tokens = await tokensForUsers(ids);
     const cover = await listingCover(e.listingId);
     const expired = e.reason === 'CHAT_WINDOW_EXPIRED';
@@ -476,7 +508,8 @@ function registerListeners() {
 
   // ── Payments (wording: verification, not money) ──
   on(EVENTS.PAYMENT_VERIFIED, async (e) => {
-    broadcast(e.userId ? `user:${e.userId}` : null, 'payment:verified', {
+    // Never fall back to the public channel: a missing userId must not fan out to everyone.
+    broadcastUsers([e.userId], 'payment:verified', {
       reference: e.reference,
       kind: e.kind,
       listingId: e.listingId,
@@ -496,6 +529,7 @@ function registerListeners() {
 
   on(EVENTS.PAYMENT_REJECTED, async (e) => {
     if (!e.userId) return;
+    broadcastUsers([e.userId], 'payment:rejected', { listingId: e.listingId, reference: e.reference });
     const tokens = await tokensForUsers([e.userId]);
     await notify(tokens, {
       title: 'Verification needs attention',
@@ -507,6 +541,8 @@ function registerListeners() {
   // ── Connection lock / 6h / failed ──
   on(EVENTS.CONNECTION_SIX_HOUR_REMINDER, async (e) => {
     const title = e.title ? String(e.title) : 'your listing';
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
+    broadcastUsers([e.sellerId, e.requesterId], 'connection:updated', { listingId: e.listingId, connectionId: e.connectionId });
     const cover = await listingCover(e.listingId);
     if (e.sellerId) {
       const tokens = await tokensForUsers([e.sellerId]);
@@ -529,6 +565,8 @@ function registerListeners() {
   });
 
   on(EVENTS.CONNECTION_FAILED, async (e) => {
+    broadcastUsers([e.sellerId, e.requesterId], 'connection:updated', { listingId: e.listingId, connectionId: e.connectionId });
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
     if (e.requesterId) {
       const tokens = await tokensForUsers([e.requesterId]);
       await notify(tokens, {
@@ -549,6 +587,9 @@ function registerListeners() {
   });
 
   on(EVENTS.LISTING_STILL_AVAILABLE, async (e) => {
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
+    broadcastUsers([e.sellerId], 'listing:updated', { listingId: e.listingId });
+    broadcast('admin', 'listing:created', { listingId: e.listingId });
     const admins = await adminUserIds();
     const tokens = await tokensForUsers(admins);
     await notify(tokens, {
@@ -572,6 +613,8 @@ function registerListeners() {
   });
 
   on(EVENTS.LISTING_EXPIRED, async (e) => {
+    broadcast('public', 'listing:updated', { listingId: e.listingId });
+    broadcastUsers([e.sellerId], 'listing:status', { listingId: e.listingId, status: 'EXPIRED' });
     if (!e.sellerId) return;
     const tokens = await tokensForUsers([e.sellerId]);
     await notify(tokens, {
