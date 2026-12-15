@@ -58,9 +58,11 @@ function toMessages(tokens, { title, body, data, imageUrl }) {
       channelId: 'default',
     };
     if (image) {
-      // Expo rich notification image (Android big picture; iOS via mutable-content / attachment URL in data)
+      // Expo rich notification (Android big picture). iOS needs a notification service
+      // extension for attachments; imageUrl in data still helps the app on open.
       msg.mutableContent = true;
       msg.richContent = { image };
+      msg.image = image;
       msg.data = { ...(msg.data || {}), imageUrl: image };
     }
     return msg;

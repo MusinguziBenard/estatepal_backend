@@ -9,13 +9,24 @@
 const { on, EVENTS } = require('./bus');
 const { notify } = require('../services/push');
 
-async function listingCover(listingId) {
+function firstImageUrl(images) {
+  if (!Array.isArray(images) || !images.length) return undefined;
+  const first = images[0];
+  if (typeof first === 'string' && /^https?:\/\//i.test(first)) return first;
+  if (first && typeof first === 'object') {
+    const u = first.url || first.secure_url || first.src;
+    if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u;
+  }
+  return undefined;
+}
+
+async function listingCover(listingId, listingObj) {
+  const fromObj = firstImageUrl(listingObj?.images);
+  if (fromObj) return fromObj;
   if (!listingId) return undefined;
   try {
     const { data } = await supabase.from('listings').select('images, title').eq('id', listingId).maybeSingle();
-    const imgs = data?.images;
-    if (Array.isArray(imgs) && imgs.length && typeof imgs[0] === 'string') return imgs[0];
-    return undefined;
+    return firstImageUrl(data?.images);
   } catch {
     return undefined;
   }
@@ -211,6 +222,7 @@ function registerListeners() {
     const cat = categoryLabel(listing.category);
     const district = shortDistrict(listing.district);
     const title = listing.title ? String(listing.title).slice(0, 40) : cat;
+    const cover = await listingCover(listing.id || e.listingId, listing);
 
     // Seller
     if (e.sellerId) {
@@ -338,15 +350,18 @@ function registerListeners() {
   // Periodic-style reminder (emitted by admin job or manual trigger)
   on(EVENTS.LISTING_REMINDER, async (e) => {
     const listing = e.listing || {};
+    const listingId = listing.id || e.listingId;
     const cat = categoryLabel(listing.category);
     const district = shortDistrict(listing.district);
+    const cover = await listingCover(listingId, listing);
     const all = await allTokens();
     await notify(all, {
       title: `Still available · ${cat} in ${district}`,
       body: listing.title
         ? `"${String(listing.title).slice(0, 40)}" is still on the market`
         : 'A verified property is still available. Check it before it goes.',
-      data: { type: 'LISTING_REMINDER', listingId: listing.id || e.listingId },
+      data: { type: 'LISTING_REMINDER', listingId },
+      imageUrl: cover,
     });
   });
 
