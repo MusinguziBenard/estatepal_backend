@@ -3,15 +3,14 @@
  *   POST /jobs/run  Header: x-jobs-key: <JOBS_SECRET or HEALTH_KEY>
  *
  * Runs:
- *  - 6h connection check-in reminders (owner + buyer)
- *  - 7d chat expiry close
+ *  - 6h automatic feed return (connection + chat stay open)
+ *  - 7d chat expiry close + connection EXPIRED
  *  - Day 15/20/25 lifecycle reminders
  *  - Day 30 auto-remove from feed
  */
 const { supabase } = require('../../db/supabase');
 const config = require('../../config');
 const { emit, EVENTS } = require('../../events/bus');
-const { mapListing } = require('../../utils/mappers');
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
 
@@ -28,37 +27,63 @@ async function logJob(name, summary, ok = true) {
   }
 }
 
-/** 6 hours after unlock: remind owner + buyer if still UNLOCKED and feed locked */
-async function connectionSixHourReminders() {
+/**
+ * 6 hours after unlock: return listing to public feed only.
+ * Does NOT close the approved buyer's connection or chat.
+ */
+async function connectionSixHourFeedReturn() {
   const cutoff = new Date(Date.now() - SIX_HOURS_MS).toISOString();
   const { data: conns } = await supabase
     .from('connections')
-    .select('*, listings!connections_listing_id_fkey(id, title, seller_id)')
+    .select('*, listings!connections_listing_id_fkey(id, title, seller_id, status, unavailable_at, feed_locked_at, feed_locked_by_connection_id, active_connection_id)')
     .eq('status', 'UNLOCKED')
     .is('feed_lock_reminded_at', null)
     .lte('unlocked_at', cutoff)
     .limit(100);
 
-  let sent = 0;
+  let returned = 0;
   for (const c of conns || []) {
     await supabase
       .from('connections')
       .update({ feed_lock_reminded_at: new Date().toISOString() })
       .eq('id', c.id);
 
+    const listing = c.listings;
+    if (
+      listing &&
+      !listing.unavailable_at &&
+      (listing.feed_locked_by_connection_id === c.id ||
+        listing.active_connection_id === c.id ||
+        listing.status === 'IN_DEAL' ||
+        listing.feed_locked_at)
+    ) {
+      // Only auto-return if not sold / unavailable
+      const patch = {
+        feed_locked_at: null,
+        feed_locked_by_connection_id: null,
+        // Keep active_connection_id so we know who is connected; clear feed lock only
+        status: listing.status === 'IN_DEAL' ? 'PUBLISHED' : listing.status,
+      };
+      // If sold/leased statuses somehow, skip
+      if (!['SOLD', 'LEASED', 'UNAVAILABLE', 'EXPIRED'].includes(listing.status)) {
+        await supabase.from('listings').update(patch).eq('id', listing.id);
+        returned += 1;
+      }
+    }
+
     emit(EVENTS.CONNECTION_SIX_HOUR_REMINDER, {
       connectionId: c.id,
       listingId: c.listing_id,
-      sellerId: c.listings?.seller_id,
+      sellerId: listing?.seller_id,
       requesterId: c.requester_id,
-      title: c.listings?.title,
+      title: listing?.title,
+      feedReturned: true,
     });
-    sent += 1;
   }
-  return { sent };
+  return { returned, processed: (conns || []).length };
 }
 
-/** Close chats whose chat_expires_at has passed (and connection not sold) */
+/** Close chats whose chat_expires_at has passed; mark connection EXPIRED; clear deal lock if still held */
 async function expireChats() {
   const now = new Date().toISOString();
   const { data: threads } = await supabase
@@ -81,11 +106,37 @@ async function expireChats() {
       .eq('id', t.connection_id)
       .eq('status', 'UNLOCKED');
 
+    // If this connection still held the feed lock, clear it so listing can stay/return public
+    if (t.listing_id && t.connection_id) {
+      const { data: listing } = await supabase
+        .from('listings')
+        .select('id, status, unavailable_at, feed_locked_by_connection_id, active_connection_id')
+        .eq('id', t.listing_id)
+        .maybeSingle();
+      if (
+        listing &&
+        !listing.unavailable_at &&
+        (listing.feed_locked_by_connection_id === t.connection_id ||
+          listing.active_connection_id === t.connection_id)
+      ) {
+        await supabase
+          .from('listings')
+          .update({
+            feed_locked_at: null,
+            feed_locked_by_connection_id: null,
+            active_connection_id: null,
+            status: listing.status === 'IN_DEAL' ? 'PUBLISHED' : listing.status,
+          })
+          .eq('id', listing.id);
+      }
+    }
+
     emit(EVENTS.CHAT_THREAD_CLOSED, {
       threadId: t.id,
       listingId: t.listing_id,
       buyerId: t.buyer_id,
       sellerId: t.seller_id,
+      connectionId: t.connection_id,
       reason: 'CHAT_WINDOW_EXPIRED',
     });
     closed += 1;
@@ -176,12 +227,18 @@ async function lifecycleReminders() {
 }
 
 async function runAll() {
-  const sixHour = await connectionSixHourReminders();
+  const sixHour = await connectionSixHourFeedReturn();
   const chats = await expireChats();
   const life = await lifecycleReminders();
-  const summary = { sixHour, chats, life, at: new Date().toISOString() };
-  await logJob('marketplace_tick', summary, true);
+  const summary = { sixHour, chats, life };
+  await logJob('runAll', summary, true);
   return summary;
 }
 
-module.exports = { runAll, connectionSixHourReminders, expireChats, lifecycleReminders };
+module.exports = {
+  runAll,
+  connectionSixHourReminders: connectionSixHourFeedReturn,
+  connectionSixHourFeedReturn,
+  expireChats,
+  lifecycleReminders,
+};

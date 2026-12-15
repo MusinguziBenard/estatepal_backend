@@ -299,7 +299,7 @@ async function updateListing(listingId, adminId, body = {}) {
     patch.description = body.description ? String(body.description).trim() : null;
   }
   if (body.category != null) {
-    if (!['LAND', 'SUGARCANE_PLANTATION'].includes(body.category)) throw validation('Invalid category');
+    if (!['LAND', 'SUGARCANE_PLANTATION', 'OTHER'].includes(body.category)) throw validation('Invalid category');
     patch.category = body.category;
   }
   if (body.transactionType != null) {
@@ -342,10 +342,13 @@ async function updateListing(listingId, adminId, body = {}) {
       'PROOF_SUBMITTED',
       'UNDER_REVIEW',
       'PUBLISHED',
+      'IN_DEAL',
+      'PENDING_REAPPROVAL',
       'EXPIRED',
       'SOLD',
       'LEASED',
       'REJECTED',
+      'UNAVAILABLE',
     ];
     if (!allowed.includes(body.status)) throw validation('Invalid status');
     patch.status = body.status;
@@ -788,8 +791,16 @@ async function adminMarkConnectionFailed(connectionId, adminId, { reason } = {})
   return connections.markFailed(connectionId, adminId, { reason, isAdmin: true });
 }
 
+async function deleteConnection(connectionId, adminId) {
+  const connections = require('../connections/service');
+  const result = await connections.remove(connectionId, adminId, { isAdmin: true });
+  await logAction(adminId, 'CONNECTION_DELETE', 'connection', connectionId, {});
+  return result;
+}
+
 
 module.exports = {
+  deleteConnection,
   dashboard,
   listPendingProofs,
   listListings,

@@ -250,4 +250,12 @@ router.post(
   })
 );
 
+router.delete(
+  '/connections/:id',
+  asyncHandler(async (req, res) => {
+    res.json(await admin.deleteConnection(req.params.id, req.user.id));
+  })
+);
+
+
 module.exports = router;

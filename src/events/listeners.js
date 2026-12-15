@@ -8,6 +8,20 @@
  */
 const { on, EVENTS } = require('./bus');
 const { notify } = require('../services/push');
+
+async function listingCover(listingId) {
+  if (!listingId) return undefined;
+  try {
+    const { data } = await supabase.from('listings').select('images, title').eq('id', listingId).maybeSingle();
+    const imgs = data?.images;
+    if (Array.isArray(imgs) && imgs.length && typeof imgs[0] === 'string') return imgs[0];
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+
 const { tokensForUsers, allTokens, adminUserIds } = require('../services/tokens');
 const { publish } = require('../services/realtime');
 const { supabase } = require('../db/supabase');
@@ -369,20 +383,25 @@ function registerListeners() {
     if (e.requesterId) broadcast(`user:${e.requesterId}`, 'connection:unlocked', payload);
     if (e.sellerId) broadcast(`user:${e.sellerId}`, 'connection:unlocked', payload);
 
+    const title = e.listingTitle || 'this property';
+    const cover = await listingCover(e.listingId);
+
     if (e.requesterId) {
       const tokens = await tokensForUsers([e.requesterId]);
       await notify(tokens, {
-        title: 'Contact unlocked ✅',
-        body: 'You can now chat with the seller inside the app.',
+        title: 'You are an approved buyer',
+        body: `You are now an approved buyer for ${title}. This property has been withdrawn from the public feed exclusively for you for 6 hours. Please engage promptly—after 6 hours, ${title} will automatically return to the public feed so the seller does not lose would-be clients, though your connection and chat remain active for up to 7 days before closing automatically.`,
         data: { type: 'CONNECTION_UNLOCKED', listingId: e.listingId, connectionId: e.connectionId },
+        imageUrl: cover,
       });
     }
     if (e.sellerId) {
       const tokens = await tokensForUsers([e.sellerId]);
       await notify(tokens, {
-        title: 'Buyer can now reach you',
-        body: 'A verified buyer unlocked your contact. You can chat inside the app.',
+        title: 'Approved buyer connected',
+        body: `An approved buyer has connected on ${title}, and the listing has been temporarily withdrawn from the public feed for 6 hours. You can mark them unresponsive at any time, or after 6 hours ${title} will automatically return to the public feed while the connection remains open for 7 days before closing automatically.`,
         data: { type: 'CONNECTION_UNLOCKED', listingId: e.listingId, connectionId: e.connectionId },
+        imageUrl: cover,
       });
     }
   });
@@ -422,10 +441,21 @@ function registerListeners() {
     const ids = [e.buyerId, e.sellerId].filter(Boolean);
     if (!ids.length) return;
     const tokens = await tokensForUsers(ids);
+    const cover = await listingCover(e.listingId);
+    const expired = e.reason === 'CHAT_WINDOW_EXPIRED';
     await notify(tokens, {
-      title: 'Chat closed',
-      body: 'This property is no longer available. The conversation has ended.',
-      data: { type: 'CHAT_CLOSED', threadId: e.threadId, listingId: e.listingId },
+      title: expired ? 'Connection closed automatically' : 'Chat closed',
+      body: expired
+        ? 'The 7-day connection window has ended. Chat access is closed and this connection is complete.'
+        : 'This conversation has ended.',
+      data: {
+        type: 'CHAT_CLOSED',
+        threadId: e.threadId,
+        listingId: e.listingId,
+        connectionId: e.connectionId,
+        reason: e.reason || undefined,
+      },
+      imageUrl: cover,
     });
   });
 
@@ -461,22 +491,24 @@ function registerListeners() {
 
   // ── Connection lock / 6h / failed ──
   on(EVENTS.CONNECTION_SIX_HOUR_REMINDER, async (e) => {
+    const title = e.title ? String(e.title) : 'your listing';
+    const cover = await listingCover(e.listingId);
     if (e.sellerId) {
       const tokens = await tokensForUsers([e.sellerId]);
       await notify(tokens, {
-        title: 'Check in on your buyer',
-        body: e.title
-          ? `It has been 6 hours since someone connected on "${String(e.title).slice(0, 28)}". Are they responsive?`
-          : 'It has been 6 hours since a buyer connected. Confirm they are serious, or mark the connection failed.',
+        title: 'Listing back on the feed',
+        body: `${title} has automatically returned to the public feed after 6 hours. Your approved buyer connection and chat stay open for up to 7 days. You can mark them unresponsive at any time.`,
         data: { type: 'CONNECTION_SIX_HOUR', listingId: e.listingId, connectionId: e.connectionId },
+        imageUrl: cover,
       });
     }
     if (e.requesterId) {
       const tokens = await tokensForUsers([e.requesterId]);
       await notify(tokens, {
-        title: 'Please respond promptly',
-        body: 'The seller expects a serious, responsive conversation. Reply in the in-app chat.',
+        title: 'Property returned to the feed',
+        body: `${title} is visible to other buyers again after the 6-hour exclusive window. Your approved buyer connection and chat remain active until the 7-day window ends.`,
         data: { type: 'CONNECTION_SIX_HOUR', listingId: e.listingId, connectionId: e.connectionId },
+        imageUrl: cover,
       });
     }
   });

@@ -48,4 +48,16 @@ router.post(
   })
 );
 
+
+router.delete(
+  '/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const result = await connections.remove(req.params.id, req.user.id, {
+      isAdmin: req.user.role === 'admin',
+    });
+    res.json(result);
+  })
+);
+
 module.exports = router;

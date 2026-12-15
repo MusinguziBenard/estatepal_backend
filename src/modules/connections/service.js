@@ -210,12 +210,7 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
 
   if (!isAdmin) {
     if (listing.seller_id !== userId) throw forbidden('Only the property owner can mark this connection failed');
-    if (conn.unlocked_at) {
-      const unlockMs = new Date(conn.unlocked_at).getTime();
-      if (Date.now() - unlockMs < 6 * 60 * 60 * 1000) {
-        throw forbidden('You can mark the connection as failed after 6 hours from unlock.');
-      }
-    }
+    // Owner may mark unresponsive at any time after unlock (instant feed return)
   }
 
   const now = new Date().toISOString();
@@ -256,4 +251,60 @@ async function markFailed(connectionId, userId, { reason, isAdmin = false } = {}
   return { ok: true, listingId: listing.id, status: 'FAILED', listingStatus: listingPatch.status || listing.status };
 }
 
-module.exports = { request, mine, received, markFailed, countsByListingIds };
+
+/**
+ * Permanently delete a connection row.
+ * Regular users may only delete closed connections (FAILED, REJECTED, EXPIRED) they own
+ * (as requester or as listing seller). Admins may delete any.
+ * Active UNLOCKED / pending connections require admin.
+ */
+async function remove(connectionId, userId, { isAdmin = false } = {}) {
+  const { data: conn } = await supabase.from('connections').select('*').eq('id', connectionId).maybeSingle();
+  if (!conn) throw notFound('Connection not found');
+
+  const closed = ['FAILED', 'REJECTED', 'EXPIRED'].includes(conn.status);
+  if (!isAdmin) {
+    if (!closed) {
+      throw forbidden('Only closed connections can be deleted. Mark as failed first, or ask admin.');
+    }
+    const { data: listing } = await supabase
+      .from('listings')
+      .select('seller_id')
+      .eq('id', conn.listing_id)
+      .maybeSingle();
+    const isSeller = listing && listing.seller_id === userId;
+    const isRequester = conn.requester_id === userId;
+    if (!isSeller && !isRequester) throw forbidden('Not allowed to delete this connection');
+  }
+
+  // Clear listing deal pointers if still pointing here
+  await supabase
+    .from('listings')
+    .update({
+      feed_locked_at: null,
+      feed_locked_by_connection_id: null,
+      active_connection_id: null,
+    })
+    .eq('active_connection_id', connectionId);
+
+  await supabase
+    .from('listings')
+    .update({
+      feed_locked_by_connection_id: null,
+    })
+    .eq('feed_locked_by_connection_id', connectionId);
+
+  // Close open chat threads for this connection
+  await supabase
+    .from('chat_threads')
+    .update({ closed_at: new Date().toISOString(), closed_reason: 'CONNECTION_DELETED' })
+    .eq('connection_id', connectionId)
+    .is('closed_at', null);
+
+  const { error } = await supabase.from('connections').delete().eq('id', connectionId);
+  if (error) throw error;
+
+  return { ok: true, id: connectionId };
+}
+
+module.exports = { request, mine, received, markFailed, countsByListingIds, remove };
