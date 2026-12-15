@@ -301,10 +301,23 @@ async function remove(connectionId, userId, { isAdmin = false } = {}) {
     .eq('connection_id', connectionId)
     .is('closed_at', null);
 
+  const listingId = conn.listing_id;
   const { error } = await supabase.from('connections').delete().eq('id', connectionId);
   if (error) throw error;
 
-  return { ok: true, id: connectionId };
+  // Keep listings.requests_count in sync so Inbox badges match the real list
+  if (listingId) {
+    const { count } = await supabase
+      .from('connections')
+      .select('id', { count: 'exact', head: true })
+      .eq('listing_id', listingId);
+    await supabase
+      .from('listings')
+      .update({ requests_count: count || 0 })
+      .eq('id', listingId);
+  }
+
+  return { ok: true, id: connectionId, listingId };
 }
 
 module.exports = { request, mine, received, markFailed, countsByListingIds, remove };

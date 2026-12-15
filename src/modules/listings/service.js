@@ -207,7 +207,8 @@ async function mine(userId) {
   }
   return rows.map((r) => {
     const mapped = mapListing(r, { isUnlocked: true, isOwner: true, liked: false });
-    if (liveCounts[r.id] != null) mapped.requestsCount = liveCounts[r.id];
+    // Always prefer live connection rows. Missing key means zero (not the stale requests_count).
+    mapped.requestsCount = liveCounts[r.id] || 0;
     return mapped;
   });
 }
