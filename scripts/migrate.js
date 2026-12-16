@@ -2,7 +2,9 @@
  * Apply SQL migrations against Postgres (DATABASE_URL required).
  *
  *   npm run migrate              → sql/schema.sql (full, idempotent)
- *   npm run migrate -- v5        → sql/migration_v5_engagement.sql only
+ *   npm run migrate -- v5        → sql/migration_v5_engagement.sql
+ *   npm run migrate -- v6        → sql/migration_v6_marketplace.sql
+ *   npm run migrate -- v7        → sql/migration_v7_popups.sql
  *   npm run migrate -- path/to.sql
  *
  * Without DATABASE_URL, prints instructions for Supabase SQL Editor.
@@ -18,6 +20,12 @@ function resolveSqlFile() {
   if (!arg) return path.join(root, 'sql', 'schema.sql');
   if (arg === 'v5' || arg === 'migration_v5') {
     return path.join(root, 'sql', 'migration_v5_engagement.sql');
+  }
+  if (arg === 'v6' || arg === 'migration_v6') {
+    return path.join(root, 'sql', 'migration_v6_marketplace.sql');
+  }
+  if (arg === 'v7' || arg === 'migration_v7' || arg === 'popups') {
+    return path.join(root, 'sql', 'migration_v7_popups.sql');
   }
   if (path.isAbsolute(arg)) return arg;
   return path.join(root, arg);
@@ -54,6 +62,8 @@ async function main() {
 Or set DATABASE_URL=postgresql://... in .env and re-run:
   npm run migrate
   npm run migrate -- v5
+  npm run migrate -- v6
+  npm run migrate -- v7
 `);
     return;
   }

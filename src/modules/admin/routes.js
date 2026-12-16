@@ -257,5 +257,115 @@ router.delete(
   })
 );
 
+// ─── Pop-ups / Announcements (v7) ───────────────────────────────────────────
+const popups = require('../popups/service');
+
+router.get(
+  '/popups',
+  asyncHandler(async (req, res) => {
+    const activeOnly =
+      req.query.active === 'true' ? true : req.query.active === 'false' ? false : undefined;
+    res.json(await popups.listAll({ activeOnly }));
+  })
+);
+
+router.get(
+  '/popups/presets/:type',
+  asyncHandler(async (req, res) => {
+    res.json(popups.presetDraft(req.params.type));
+  })
+);
+
+router.get(
+  '/popups/:id',
+  asyncHandler(async (req, res) => {
+    res.json(await popups.getById(req.params.id));
+  })
+);
+
+router.post(
+  '/popups',
+  validate(
+    z.object({
+      presetType: z.enum(['app_update', 'in_app_navigation', 'terms_policy', 'promo_campaign', 'custom']).optional(),
+      title: z.string().min(1).max(200),
+      body: z.string().min(1).max(4000),
+      imageUrl: z.string().max(1000).nullable().optional(),
+      learnMoreText: z.string().max(80).nullable().optional(),
+      learnMoreUrl: z.string().max(1000).nullable().optional(),
+      primaryButtonText: z.string().min(1).max(60).optional(),
+      primaryActionType: z.enum(['in_app_route', 'external_url', 'play_store_update', 'dismiss_only']).optional(),
+      primaryActionTarget: z.string().max(500).nullable().optional(),
+      secondaryButtonText: z.string().max(60).nullable().optional(),
+      secondaryActionType: z.enum(['dismiss_only', 'in_app_route', 'external_url']).nullable().optional(),
+      secondaryActionTarget: z.string().max(500).nullable().optional(),
+      targetAudience: z.enum(['all', 'owners', 'buyers']).optional(),
+      minRequiredVersion: z.string().max(32).nullable().optional(),
+      latestVersion: z.string().max(32).nullable().optional(),
+      isBlocking: z.boolean().optional(),
+      frequency: z.enum(['once_per_user', 'once_per_version', 'every_open_until_dismissed']).optional(),
+      isActive: z.boolean().optional(),
+      expiresAt: z.string().max(40).nullable().optional(),
+      priority: z.number().int().min(0).max(1000).optional(),
+    })
+  ),
+  asyncHandler(async (req, res) => {
+    res.status(201).json(await popups.create(req.body, req.user.id));
+  })
+);
+
+router.patch(
+  '/popups/:id',
+  validate(
+    z
+      .object({
+        presetType: z.enum(['app_update', 'in_app_navigation', 'terms_policy', 'promo_campaign', 'custom']).optional(),
+        title: z.string().min(1).max(200).optional(),
+        body: z.string().min(1).max(4000).optional(),
+        imageUrl: z.string().max(1000).nullable().optional(),
+        learnMoreText: z.string().max(80).nullable().optional(),
+        learnMoreUrl: z.string().max(1000).nullable().optional(),
+        primaryButtonText: z.string().min(1).max(60).optional(),
+        primaryActionType: z.enum(['in_app_route', 'external_url', 'play_store_update', 'dismiss_only']).optional(),
+        primaryActionTarget: z.string().max(500).nullable().optional(),
+        secondaryButtonText: z.string().max(60).nullable().optional(),
+        secondaryActionType: z.enum(['dismiss_only', 'in_app_route', 'external_url']).nullable().optional(),
+        secondaryActionTarget: z.string().max(500).nullable().optional(),
+        targetAudience: z.enum(['all', 'owners', 'buyers']).optional(),
+        minRequiredVersion: z.string().max(32).nullable().optional(),
+        latestVersion: z.string().max(32).nullable().optional(),
+        isBlocking: z.boolean().optional(),
+        frequency: z.enum(['once_per_user', 'once_per_version', 'every_open_until_dismissed']).optional(),
+        isActive: z.boolean().optional(),
+        expiresAt: z.string().max(40).nullable().optional(),
+        priority: z.number().int().min(0).max(1000).optional(),
+      })
+      .partial()
+  ),
+  asyncHandler(async (req, res) => {
+    res.json(await popups.update(req.params.id, req.body, req.user.id));
+  })
+);
+
+router.post(
+  '/popups/:id/activate',
+  asyncHandler(async (req, res) => {
+    res.json(await popups.setActive(req.params.id, true));
+  })
+);
+
+router.post(
+  '/popups/:id/deactivate',
+  asyncHandler(async (req, res) => {
+    res.json(await popups.setActive(req.params.id, false));
+  })
+);
+
+router.delete(
+  '/popups/:id',
+  asyncHandler(async (req, res) => {
+    res.json(await popups.remove(req.params.id));
+  })
+);
 
 module.exports = router;

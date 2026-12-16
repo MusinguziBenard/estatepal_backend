@@ -28,6 +28,7 @@ const realtimeRoutes = require('./modules/realtime/routes');
 const uploadsRoutes = require('./modules/uploads/routes');
 const chatRoutes = require('./modules/chat/routes');
 const jobsRoutes = require('./modules/jobs/routes');
+const popupsRoutes = require('./modules/popups/routes');
 
 function createApp() {
   const app = express();
@@ -59,7 +60,7 @@ function createApp() {
 
   // Root + liveness (root route added so opening the bare URL returns 200 OK).
   app.get('/', (_req, res) => {
-    res.json({ ok: true, service: 'estatepal-api', status: 'running', version: 'v6-marketplace' });
+    res.json({ ok: true, service: 'estatepal-api', status: 'running', version: 'v7-popups' });
   });
   app.use('/health', healthRoutes);
 
@@ -75,6 +76,7 @@ function createApp() {
   app.use('/uploads', uploadsRoutes);
   app.use('/chat', chatRoutes);
   app.use('/jobs', jobsRoutes);
+  app.use('/popups', popupsRoutes);
 
   app.use((_req, res) => {
     res.status(404).json({ message: 'Not found', code: 'NOT_FOUND' });
