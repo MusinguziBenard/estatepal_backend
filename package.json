@@ -12,7 +12,7 @@
     "check": "node scripts/check.js"
   },
   "engines": {
-    "node": "20.x"
+    "node": "26.x"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.1",
