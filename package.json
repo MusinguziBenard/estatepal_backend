@@ -1,7 +1,7 @@
 {
   "name": "estatepal-backend",
   "version": "1.0.0",
-  "description": "EstatePal API — land & sugarcane marketplace backend (Vercel-ready, Supabase Realtime)",
+  "description": "EstatePal API \u2014 land & sugarcane marketplace backend (Vercel-ready, Supabase Realtime)",
   "main": "src/server.js",
   "type": "commonjs",
   "scripts": {
@@ -12,7 +12,7 @@
     "check": "node scripts/check.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": "20.x"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.1",
