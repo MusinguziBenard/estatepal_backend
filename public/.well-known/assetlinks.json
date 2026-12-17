@@ -4,10 +4,8 @@
     "target": {
       "namespace": "android_app",
       "package_name": "ug.bunyoro.marketplace",
-      "sha256_cert_fingerprints": [
-        "PASTE_GOOGLE_PLAY_APP_SIGNING_FINGERPRINT_HERE",
-        "PASTE_UPLOAD_KEY_FINGERPRINT_HERE_OR_REMOVE_THIS_LINE"
-      ]
+      "sha256_cert_fingerprints":
+        ["65:64:51:45:97:2A:1A:10:A2:69:F8:D3:6B:7E:B1:59:88:6B:21:12:59:D0:85:A6:D8:7B:91:12:B8:E9:18:6C"]
     }
   }
 ]
