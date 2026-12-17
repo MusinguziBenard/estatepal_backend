@@ -7,14 +7,12 @@
  * Mount (Express) BEFORE auth middleware, rate limiters that need a token, and any 404 handler:
  *
  *     const share = require('./share-routes');
- *     app.use(share());                 // uses Prisma if available, see getListing below
+ *     app.use(share());                 // reads listings from Supabase (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY)
  *
  * Nothing existing is touched; GET / and every other route keep working.
  * Only PUBLIC fields are read and rendered: title, price, acreage, district/location, first image.
  * Seller phone/email/GPS are never selected from the database and never output.
  */
-const fs = require('fs');
-const path = require('path');
 const express = require('express');
 
 const PACKAGE = 'ug.bunyoro.marketplace';
@@ -40,31 +38,58 @@ const safeHttps = (u) => {
 };
 
 /**
- * Default data access: Prisma (field names match the mobile API: advertisedValueUGX, acreage, district...).
- * Selects ONLY public columns. If your backend uses something else, pass your own
- * `getListing(id) => { title, price, acreage, location, image } | null` to share().
+ * Default data access: Supabase (service-role key, server side only).
+ * Env vars (you already have these for the backend): SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
+ * Optional: SUPABASE_LISTINGS_TABLE to force the table name.
+ * It tries the table/column spellings below and remembers the first one that works, so it
+ * copes with camelCase (Prisma-style) or snake_case columns. Only PUBLIC columns are selected.
+ * Edit TABLES / COLS if your schema differs.
  */
-function defaultGetListing() {
-  let prisma;
+const TABLES = [process.env.SUPABASE_LISTINGS_TABLE, 'Listing', 'listings', 'Listings'].filter(Boolean);
+const COLS = [
+  // camelCase (unlikely on this backend)
+  { sel: 'title,advertisedValueUGX,acreage,category,district,subcounty,customLocation,images,status,unavailableAt,feedLockedAt',
+    map: (r) => ({ price: r.advertisedValueUGX, custom: r.customLocation, gone: r.unavailableAt || r.feedLockedAt }) },
+  // snake_case — matches EstatePal schema.sql + migrations
+  { sel: 'title,advertised_value_ugx,acreage,category,district,subcounty,custom_location,images,status,unavailable_at,feed_locked_at',
+    map: (r) => ({ price: r.advertised_value_ugx, custom: r.custom_location, gone: r.unavailable_at || r.feed_locked_at }) },
+];
+
+function supabaseGetListing(client) {
+  let working = null; // { table, cols } once a combination succeeds
   return async (id) => {
-    if (!prisma) {
-      const { PrismaClient } = require('@prisma/client');
-      prisma = global.prisma || (global.prisma = new PrismaClient());
+    if (!client) {
+      try {
+        // Reuse the app's service-role client when share-routes is mounted from src/app.js
+        client = require('./src/db/supabase').supabase;
+      } catch (_) {
+        const { createClient } = require('@supabase/supabase-js');
+        client = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+          auth: { persistSession: false },
+        });
+      }
     }
-    const l = await prisma.listing.findFirst({
-      where: { id, status: 'PUBLISHED', unavailableAt: null },
-      select: {
-        title: true, advertisedValueUGX: true, acreage: true, category: true,
-        district: true, subcounty: true, customLocation: true, images: true,
-      },
-    });
-    if (!l) return null;
-    const first = Array.isArray(l.images) ? l.images[0] : null;
+    const combos = working ? [working]
+      : TABLES.flatMap((table) => COLS.map((cols) => ({ table, cols })));
+    let row = null, hit = null, lastErr = null;
+    for (const c of combos) {
+      const { data, error } = await client.from(c.table).select(c.cols.sel).eq('id', id).maybeSingle();
+      if (error) { lastErr = error; continue; }
+      hit = c; row = data; break;
+    }
+    if (!hit) throw new Error('no listings table/columns matched: ' + (lastErr && lastErr.message));
+    working = hit;
+    if (!row || row.status !== 'PUBLISHED') return null;
+    const m = hit.cols.map(row);
+    if (m.gone) return null;
+    let imgs = row.images;
+    if (typeof imgs === 'string') { try { imgs = JSON.parse(imgs); } catch { imgs = [imgs]; } }
+    const first = Array.isArray(imgs) ? imgs[0] : null;
     return {
-      title: l.title,
-      price: l.advertisedValueUGX,
-      acreage: l.category === 'OTHER' ? null : l.acreage,
-      location: l.customLocation || [l.subcounty, l.district].filter(Boolean).join(', '),
+      title: row.title,
+      price: m.price,
+      acreage: row.category === 'OTHER' ? null : row.acreage,
+      location: m.custom || [row.subcounty, row.district].filter(Boolean).join(', '),
       image: typeof first === 'string' ? first : first && first.url,
     };
   };
@@ -107,11 +132,10 @@ a.btn{display:inline-block;margin-top:20px;padding:14px 26px;background:#1B7A3D;
 
 module.exports = function share({ getListing } = {}) {
   const router = express.Router();
-  const lookup = getListing || defaultGetListing();
+  const lookup = getListing || supabaseGetListing();
 
-  // Loaded once at boot. Edit public/.well-known/assetlinks.json (fingerprints), not this file.
-  const linksFile = path.join(__dirname, 'public', '.well-known', 'assetlinks.json');
-  const assetlinks = fs.readFileSync(linksFile, 'utf8');
+  // require() (not fs) so Vercel always bundles the file. Edit public/.well-known/assetlinks.json, not this file.
+  const assetlinks = JSON.stringify(require('./public/.well-known/assetlinks.json'), null, 2);
   if (/PASTE_/.test(assetlinks)) {
     console.warn('[share] assetlinks.json still has PASTE_ placeholders: Android App Links will NOT verify until you add the real SHA-256 fingerprints.');
   }
@@ -137,3 +161,4 @@ module.exports = function share({ getListing } = {}) {
 };
 module.exports.renderPage = renderPage;
 module.exports.ID_RE = ID_RE;
+module.exports.supabaseGetListing = supabaseGetListing;

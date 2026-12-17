@@ -30,6 +30,9 @@ const chatRoutes = require('./modules/chat/routes');
 const jobsRoutes = require('./modules/jobs/routes');
 const popupsRoutes = require('./modules/popups/routes');
 
+// Public share + Android App Links (no auth). Mounted early, before 404.
+const shareRoutes = require('../share-routes');
+
 function createApp() {
   const app = express();
 
@@ -77,6 +80,9 @@ function createApp() {
   app.use('/chat', chatRoutes);
   app.use('/jobs', jobsRoutes);
   app.use('/popups', popupsRoutes);
+
+  // Public link previews + assetlinks.json (must be before the 404 handler)
+  app.use(shareRoutes());
 
   app.use((_req, res) => {
     res.status(404).json({ message: 'Not found', code: 'NOT_FOUND' });
