@@ -1,0 +1,13 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "ug.bunyoro.marketplace",
+      "sha256_cert_fingerprints": [
+        "PASTE_GOOGLE_PLAY_APP_SIGNING_FINGERPRINT_HERE",
+        "PASTE_UPLOAD_KEY_FINGERPRINT_HERE_OR_REMOVE_THIS_LINE"
+      ]
+    }
+  }
+]
