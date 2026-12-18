@@ -286,57 +286,73 @@ async function updateProfile(userId, { name, avatar, email, pushEnabled }) {
   if (loadErr || !current) throw notFound('User not found');
 
   const verified = current.identity_verification_status === 'VERIFIED';
+  const hasAvatar = !!(current.profile_picture_url && String(current.profile_picture_url).trim());
+  const hasEmail = !!(current.email && String(current.email).trim());
   const patch = {};
 
+  // Push preference is always allowed (Play policy: user-controllable notifications).
   if (pushEnabled != null) patch.notifications_enabled = !!pushEnabled;
 
-  // Verified users may only update push preference here; phone changes go through requestPhoneChange.
-  if (verified) {
-    if (name != null || avatar || email) {
-      throw validation(
-        'Verified accounts can only request a phone number update. Contact support or use Request phone update.'
-      );
+  // Name: unverified may edit; verified may only set if currently missing.
+  if (name != null) {
+    const n = String(name).trim();
+    if (n.length < 2) throw validation('Please enter your name');
+    if (verified && current.name && String(current.name).trim().length >= 2) {
+      throw validation('Verified accounts cannot change their name here.');
     }
-  } else {
-    if (name != null) {
-      const n = String(name).trim();
-      if (n.length < 2) throw validation('Please enter your name');
-      patch.name = n;
-    }
-    if (email != null && String(email).trim()) {
-      const normEmail = normalizeEmail(email);
-      if (!normEmail) throw validation('Invalid email address');
-      if (normEmail !== current.email) {
-        const { data: existingEmail } = await supabase
-          .from('users')
-          .select('id')
-          .eq('email', normEmail)
-          .maybeSingle();
-        if (existingEmail && existingEmail.id !== userId) {
-          throw conflict('An account with this email already exists');
-        }
-        patch.email = normEmail;
-        // Changing email clears prior verification
-        if (current.email_verified_at) patch.email_verified_at = null;
+    patch.name = n;
+  }
+
+  // Email: always allowed when missing; unverified may also change existing email.
+  if (email != null && String(email).trim()) {
+    const normEmail = normalizeEmail(email);
+    if (!normEmail) throw validation('Invalid email address');
+    if (normEmail !== current.email) {
+      if (verified && hasEmail) {
+        throw validation('Verified accounts cannot change an existing email here.');
       }
+      const { data: existingEmail } = await supabase
+        .from('users')
+        .select('id')
+        .eq('email', normEmail)
+        .maybeSingle();
+      if (existingEmail && existingEmail.id !== userId) {
+        throw conflict('An account with this email already exists');
+      }
+      patch.email = normEmail;
+      if (current.email_verified_at) patch.email_verified_at = null;
     }
-    if (avatar) {
+  }
+
+  // Avatar: missing → always allow first photo. Existing → 5‑month cooldown for unverified only.
+  // Verified with an existing photo cannot replace it self-serve.
+  if (avatar) {
+    if (verified && hasAvatar) {
+      throw validation('Verified accounts cannot change their photo here.');
+    }
+    if (hasAvatar) {
       const last = current.profile_picture_updated_at
         ? new Date(current.profile_picture_updated_at).getTime()
         : 0;
-      if (last && Date.now() - last < AVATAR_COOLDOWN_MS) {
+      // No timestamp but has photo (legacy) → treat as already used; block until they have a timestamp path.
+      if (!last || Date.now() - last < AVATAR_COOLDOWN_MS) {
+        if (!last) {
+          throw validation(
+            'You already have a profile photo. Unverified accounts can change it only once every 5 months.'
+          );
+        }
         const daysLeft = Math.ceil((AVATAR_COOLDOWN_MS - (Date.now() - last)) / 86400_000);
         throw validation(
           `Unverified accounts can update their photo only once every 5 months. Try again in about ${daysLeft} day${daysLeft === 1 ? '' : 's'}.`
         );
       }
-      patch.profile_picture_url = await uploadDataUrl(
-        avatar,
-        'estatepal/profiles',
-        `profile-${userId}-${Date.now()}`
-      );
-      patch.profile_picture_updated_at = new Date().toISOString();
     }
+    patch.profile_picture_url = await uploadDataUrl(
+      avatar,
+      'estatepal/profiles',
+      `profile-${userId}-${Date.now()}`
+    );
+    patch.profile_picture_updated_at = new Date().toISOString();
   }
 
   if (Object.keys(patch).length === 0) {

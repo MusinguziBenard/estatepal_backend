@@ -36,12 +36,14 @@ async function tokensForUsers(userIds) {
   // Respect each user's notification toggle (Play policy: user-controllable notifications).
   const enabledUsers = [];
   for (const part of chunk([...new Set(userIds)], IN_CHUNK)) {
+    // null is treated as opted-in (matches mapUser: notifications_enabled !== false)
     const { data } = await supabase
       .from('users')
-      .select('id, push_tokens')
-      .in('id', part)
-      .eq('notifications_enabled', true);
-    enabledUsers.push(...(data || []));
+      .select('id, push_tokens, notifications_enabled')
+      .in('id', part);
+    for (const u of data || []) {
+      if (u.notifications_enabled !== false) enabledUsers.push(u);
+    }
   }
   const ids = enabledUsers.map((u) => u.id);
   if (!ids.length) return [];

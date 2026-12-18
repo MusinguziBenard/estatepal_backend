@@ -11,14 +11,20 @@
 function mapUser(row, opts = {}) {
   if (!row) return null;
   const avatarUpdatedAt = row.profile_picture_updated_at || null;
+  const hasAvatar = !!(row.profile_picture_url && String(row.profile_picture_url).trim());
   const verified = row.identity_verification_status === 'VERIFIED';
-  // Unverified: photo once every ~5 months. Verified: photo not self-service.
+  // Missing photo → always allow first upload (verified or not).
+  // Existing photo → 5‑month cooldown for unverified only; verified cannot replace.
   let canUpdateAvatar = false;
-  if (!verified) {
-    if (!avatarUpdatedAt) canUpdateAvatar = true;
-    else {
+  if (!hasAvatar) {
+    canUpdateAvatar = true;
+  } else if (!verified) {
+    if (avatarUpdatedAt) {
       const elapsed = Date.now() - new Date(avatarUpdatedAt).getTime();
       canUpdateAvatar = elapsed >= 5 * 30 * 24 * 60 * 60 * 1000;
+    } else {
+      // Has a photo from before timestamps existed — treat as already used.
+      canUpdateAvatar = false;
     }
   }
 
