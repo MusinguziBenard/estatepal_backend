@@ -43,7 +43,8 @@ async function ensureThread(connectionId, userId) {
     if (thread.closed_at) {
       throw conflict('This chat was closed because the property is no longer available.');
     }
-    return mapThread(thread, listing.title);
+    const profiles = await loadProfiles([thread.buyer_id, thread.seller_id]);
+    return mapThread(thread, listing.title, userId, profiles);
   }
 
   // Create
@@ -59,11 +60,37 @@ async function ensureThread(connectionId, userId) {
     .single();
   if (error) throw error;
 
-  return mapThread(created, listing.title);
+  const profiles = await loadProfiles([created.buyer_id, created.seller_id]);
+  return mapThread(created, listing.title, userId, profiles);
 }
 
-function mapThread(row, listingTitle) {
+/** Public chat profile (name + photo) for the people in a conversation. */
+async function loadProfiles(ids) {
+  const unique = [...new Set((ids || []).filter(Boolean))];
+  const map = {};
+  if (!unique.length) return map;
+  const { data, error } = await supabase
+    .from('users')
+    .select('id, name, profile_picture_url')
+    .in('id', unique);
+  if (error) {
+    console.warn('[chat] profile lookup failed', error.message);
+    return map;
+  }
+  for (const u of data || []) {
+    map[u.id] = { id: u.id, name: u.name || undefined, avatarUrl: u.profile_picture_url || undefined };
+  }
+  return map;
+}
+
+function mapThread(row, listingTitle, viewerId, profiles) {
+  const buyer = profiles?.[row.buyer_id] || { id: row.buyer_id };
+  const seller = profiles?.[row.seller_id] || { id: row.seller_id };
   return {
+    buyer,
+    seller,
+    // The other participant, from the viewer's point of view (what the chat UI shows)
+    other: viewerId ? (row.buyer_id === viewerId ? seller : buyer) : undefined,
     id: row.id,
     listingId: row.listing_id,
     connectionId: row.connection_id,
@@ -102,7 +129,8 @@ async function listThreads(userId) {
     const { data: listings } = await supabase.from('listings').select('id, title').in('id', listingIds);
     for (const l of listings || []) titles[l.id] = l.title;
   }
-  return rows.map((t) => mapThread(t, titles[t.listing_id]));
+  const profiles = await loadProfiles(rows.flatMap((t) => [t.buyer_id, t.seller_id]));
+  return rows.map((t) => mapThread(t, titles[t.listing_id], userId, profiles));
 }
 
 async function getMessages(threadId, userId, { cursor, limit = 50 } = {}) {
@@ -135,8 +163,11 @@ async function getMessages(threadId, userId, { cursor, limit = 50 } = {}) {
     .is('read_at', null);
 
   const messages = (data || []).map(mapMessage).reverse();
+  const profiles = await loadProfiles([thread.buyer_id, thread.seller_id]);
   return {
-    thread: mapThread(thread),
+    thread: mapThread(thread, undefined, userId, profiles),
+    // `items` is what the mobile app reads; `messages` kept for older clients.
+    items: messages,
     messages,
     nextCursor: data && data.length ? data[data.length - 1].created_at : null,
   };
