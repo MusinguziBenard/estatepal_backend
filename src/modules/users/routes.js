@@ -34,7 +34,9 @@ router.patch(
   })
 );
 
-// Consolidated profile update the app actually calls: PATCH /me/profile { name?, avatar?, pushEnabled? }
+// Consolidated profile update: PATCH /me/profile { name?, avatar?, email?, pushEnabled? }
+// Unverified users may update name/email/avatar (avatar once per 5 months).
+// Verified users may only update push preference; phone changes use /request-phone-change.
 router.patch(
   '/profile',
   requireAuth,
@@ -42,11 +44,22 @@ router.patch(
     z.object({
       name: z.string().min(2).optional(),
       avatar: z.string().optional(), // data: URL or remote URL
+      email: z.string().email().optional(),
       pushEnabled: z.boolean().optional(),
     })
   ),
   asyncHandler(async (req, res) => {
     res.json(await auth.updateProfile(req.user.id, req.body));
+  })
+);
+
+// Verified users only: request a phone number change (admin reviews).
+router.post(
+  '/request-phone-change',
+  requireAuth,
+  validate(z.object({ phone: z.string().min(10).max(20) })),
+  asyncHandler(async (req, res) => {
+    res.json(await auth.requestPhoneChange(req.user.id, req.body.phone));
   })
 );
 

@@ -278,16 +278,136 @@ async function submitIdentity(userId, { nationalIdImage, nationalIdName }) {
   return mapUser(updated);
 }
 
-/** Consolidated profile update: name / avatar / push preference, any subset. */
-async function updateProfile(userId, { name, avatar, pushEnabled }) {
+const AVATAR_COOLDOWN_MS = 5 * 30 * 24 * 60 * 60 * 1000; // ~5 months
+
+/** Consolidated profile update: name / avatar / email / push. Rules depend on verification status. */
+async function updateProfile(userId, { name, avatar, email, pushEnabled }) {
+  const { data: current, error: loadErr } = await supabase.from('users').select('*').eq('id', userId).single();
+  if (loadErr || !current) throw notFound('User not found');
+
+  const verified = current.identity_verification_status === 'VERIFIED';
   const patch = {};
-  if (name != null) patch.name = String(name).trim();
+
   if (pushEnabled != null) patch.notifications_enabled = !!pushEnabled;
-  if (avatar) patch.profile_picture_url = await uploadDataUrl(avatar, 'estatepal/profiles', `profile-${userId}-${Date.now()}`);
+
+  // Verified users may only update push preference here; phone changes go through requestPhoneChange.
+  if (verified) {
+    if (name != null || avatar || email) {
+      throw validation(
+        'Verified accounts can only request a phone number update. Contact support or use Request phone update.'
+      );
+    }
+  } else {
+    if (name != null) {
+      const n = String(name).trim();
+      if (n.length < 2) throw validation('Please enter your name');
+      patch.name = n;
+    }
+    if (email != null && String(email).trim()) {
+      const normEmail = normalizeEmail(email);
+      if (!normEmail) throw validation('Invalid email address');
+      if (normEmail !== current.email) {
+        const { data: existingEmail } = await supabase
+          .from('users')
+          .select('id')
+          .eq('email', normEmail)
+          .maybeSingle();
+        if (existingEmail && existingEmail.id !== userId) {
+          throw conflict('An account with this email already exists');
+        }
+        patch.email = normEmail;
+        // Changing email clears prior verification
+        if (current.email_verified_at) patch.email_verified_at = null;
+      }
+    }
+    if (avatar) {
+      const last = current.profile_picture_updated_at
+        ? new Date(current.profile_picture_updated_at).getTime()
+        : 0;
+      if (last && Date.now() - last < AVATAR_COOLDOWN_MS) {
+        const daysLeft = Math.ceil((AVATAR_COOLDOWN_MS - (Date.now() - last)) / 86400_000);
+        throw validation(
+          `Unverified accounts can update their photo only once every 5 months. Try again in about ${daysLeft} day${daysLeft === 1 ? '' : 's'}.`
+        );
+      }
+      patch.profile_picture_url = await uploadDataUrl(
+        avatar,
+        'estatepal/profiles',
+        `profile-${userId}-${Date.now()}`
+      );
+      patch.profile_picture_updated_at = new Date().toISOString();
+    }
+  }
+
+  if (Object.keys(patch).length === 0) {
+    return mapUser(current);
+  }
 
   const { data, error } = await supabase.from('users').update(patch).eq('id', userId).select('*').single();
   if (error) throw error;
+
+  // If email was newly set/changed, send verification code (best-effort).
+  if (patch.email && !data.email_verified_at) {
+    try {
+      await sendEmailCodeInternal(userId, patch.email);
+    } catch {
+      // non-fatal; user can resend from the app
+    }
+  }
+
   return mapUser(data);
+}
+
+/**
+ * Verified users request a phone number change. Admin reviews; we store pending_phone
+ * and a row in phone_change_requests for the admin panel.
+ */
+async function requestPhoneChange(userId, newPhoneRaw) {
+  const { data: current, error: loadErr } = await supabase.from('users').select('*').eq('id', userId).single();
+  if (loadErr || !current) throw notFound('User not found');
+  if (current.identity_verification_status !== 'VERIFIED') {
+    throw validation('Only verified accounts request phone updates this way. Unverified users can update their profile directly.');
+  }
+
+  const newPhone = normalizePhone(newPhoneRaw);
+  if (newPhone === current.phone) throw validation('That is already your phone number');
+
+  const { data: taken } = await supabase.from('users').select('id').eq('phone', newPhone).maybeSingle();
+  if (taken) throw conflict('That phone number is already in use');
+
+  const { data: pending } = await supabase
+    .from('phone_change_requests')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('status', 'PENDING')
+    .maybeSingle();
+  if (pending) throw validation('You already have a pending phone update request');
+
+  await supabase.from('phone_change_requests').insert({
+    user_id: userId,
+    old_phone: current.phone,
+    new_phone: newPhone,
+    status: 'PENDING',
+  });
+
+  const { data: updated, error } = await supabase
+    .from('users')
+    .update({
+      pending_phone: newPhone,
+      pending_phone_requested_at: new Date().toISOString(),
+    })
+    .eq('id', userId)
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  emit(EVENTS.PHONE_CHANGE_REQUESTED, {
+    userId,
+    oldPhone: current.phone,
+    newPhone,
+  });
+
+  return mapUser(updated);
 }
 
 /**
@@ -437,6 +557,7 @@ module.exports = {
   verifyPhone,
   submitIdentity,
   updateProfile,
+  requestPhoneChange,
   resolveSession,
   me,
   meAdmin,

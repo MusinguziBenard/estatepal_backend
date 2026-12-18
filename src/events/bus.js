@@ -12,6 +12,7 @@ const EVENTS = {
   IDENTITY_SUBMITTED: 'user.identity_submitted',
   IDENTITY_VERIFIED: 'user.identity_verified',
   IDENTITY_REJECTED: 'user.identity_rejected',
+  PHONE_CHANGE_REQUESTED: 'user.phone_change_requested',
 
   LISTING_CREATED: 'listing.created',
   LISTING_PROOF_SUBMITTED: 'listing.proof_submitted',

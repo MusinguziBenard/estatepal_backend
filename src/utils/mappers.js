@@ -10,12 +10,27 @@
  */
 function mapUser(row, opts = {}) {
   if (!row) return null;
+  const avatarUpdatedAt = row.profile_picture_updated_at || null;
+  const verified = row.identity_verification_status === 'VERIFIED';
+  // Unverified: photo once every ~5 months. Verified: photo not self-service.
+  let canUpdateAvatar = false;
+  if (!verified) {
+    if (!avatarUpdatedAt) canUpdateAvatar = true;
+    else {
+      const elapsed = Date.now() - new Date(avatarUpdatedAt).getTime();
+      canUpdateAvatar = elapsed >= 5 * 30 * 24 * 60 * 60 * 1000;
+    }
+  }
+
   const base = {
     id: row.id,
     phone: row.phone,
     email: row.email || undefined,
     name: row.name || undefined,
     avatarUrl: row.profile_picture_url || undefined,
+    avatarUpdatedAt: avatarUpdatedAt || undefined,
+    canUpdateAvatar,
+    pendingPhone: row.pending_phone || undefined,
     role: row.role,
     emailVerified: !!row.email_verified_at,
     phoneVerified: !!row.phone_verified_at,
