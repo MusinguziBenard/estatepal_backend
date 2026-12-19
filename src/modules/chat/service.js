@@ -1,6 +1,7 @@
 const { supabase } = require('../../db/supabase');
 const { notFound, forbidden, validation, conflict } = require('../../utils/errors');
 const { emit, EVENTS } = require('../../events/bus');
+const { publish } = require('../../services/realtime');
 
 /**
  * Ensure a chat thread exists for an UNLOCKED connection.
@@ -150,6 +151,27 @@ async function listThreads(userId) {
         unreadByThread[m.thread_id] = (unreadByThread[m.thread_id] || 0) + 1;
       }
     }
+
+    // Opening the chat list means incoming messages reached this device: mark them delivered
+    // (double grey tick for the sender) and tell each sender once per thread.
+    try {
+      const { data: delivered } = await supabase
+        .from('chat_messages')
+        .update({ delivered_at: new Date().toISOString() })
+        .in('thread_id', threadIds)
+        .neq('sender_id', userId)
+        .is('delivered_at', null)
+        .select('id, thread_id, sender_id');
+      const notified = new Set();
+      for (const d of delivered || []) {
+        const k = `${d.thread_id}:${d.sender_id}`;
+        if (notified.has(k)) continue;
+        notified.add(k);
+        publish(`user:${d.sender_id}`, 'chat:updated', { threadId: d.thread_id });
+      }
+    } catch (err) {
+      console.warn('[chat] delivered update failed', err?.message || err);
+    }
   }
 
   const mapped = rows.map((t) => {
@@ -193,13 +215,21 @@ async function getMessages(threadId, userId, { cursor, limit = 50 } = {}) {
   const { data, error } = await query;
   if (error) throw error;
 
-  // Mark incoming as read
-  await supabase
+  // Mark incoming as read (also delivered), and tell the sender so their ticks turn blue live.
+  const nowIso = new Date().toISOString();
+  const { data: newlyRead } = await supabase
     .from('chat_messages')
-    .update({ read_at: new Date().toISOString() })
+    .update({ read_at: nowIso, delivered_at: nowIso })
     .eq('thread_id', threadId)
     .neq('sender_id', userId)
-    .is('read_at', null);
+    .is('read_at', null)
+    .select('id');
+  if (newlyRead && newlyRead.length) {
+    const otherId = thread.buyer_id === userId ? thread.seller_id : thread.buyer_id;
+    publish(`user:${otherId}`, 'chat:updated', { threadId, listingId: thread.listing_id });
+    // The reader's own unread badge changed too (other devices / chat list).
+    publish(`user:${userId}`, 'chat:updated', { threadId, listingId: thread.listing_id });
+  }
 
   const messages = (data || []).map(mapMessage).reverse();
   const profiles = await loadProfiles([thread.buyer_id, thread.seller_id]);
