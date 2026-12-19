@@ -3,6 +3,7 @@ const config = require('../../config');
 const { notFound, validation, conflict } = require('../../utils/errors');
 const { emit, EVENTS } = require('../../events/bus');
 const { mapListing } = require('../../utils/mappers');
+const chatService = require('../chat/service');
 
 const CHAT_WINDOW_DAYS = 7;
 
@@ -213,26 +214,30 @@ async function verifyProof(proofId, adminId, { approve = true, note } = {}) {
         .single();
       sellerId = listingRow?.seller_id || null;
 
-      // Ensure chat thread exists with expiry
-      const { data: existingThread } = await supabase
-        .from('chat_threads')
-        .select('id')
-        .eq('connection_id', conn.id)
-        .maybeSingle();
-      if (!existingThread) {
-        await supabase.from('chat_threads').insert({
-          listing_id: conn.listing_id,
-          connection_id: conn.id,
-          buyer_id: conn.requester_id,
-          seller_id: sellerId,
-          expires_at: chatExpires.toISOString(),
-        });
-      } else {
-        await supabase
-          .from('chat_threads')
-          .update({ expires_at: chatExpires.toISOString(), closed_at: null, closed_reason: null })
-          .eq('id', existingThread.id);
-      }
+      // Thread + automated opener for BOTH buyer and seller (idempotent)
+      let buyerName = null;
+      let sellerName = null;
+      try {
+        const { data: people } = await supabase
+          .from('users')
+          .select('id, name')
+          .in('id', [conn.requester_id, sellerId].filter(Boolean));
+        for (const u of people || []) {
+          if (u.id === conn.requester_id) buyerName = u.name;
+          if (u.id === sellerId) sellerName = u.name;
+        }
+      } catch (_) { /* ignore */ }
+
+      await chatService.ensureThreadWithOpener({
+        connectionId: conn.id,
+        listingId: conn.listing_id,
+        buyerId: conn.requester_id,
+        sellerId,
+        listingTitle: listingRow?.title,
+        buyerName,
+        sellerName,
+        expiresAt: chatExpires.toISOString(),
+      });
     }
 
     emit(EVENTS.CONNECTION_UNLOCKED, {

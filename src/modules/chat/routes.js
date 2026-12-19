@@ -48,4 +48,15 @@ router.post(
   })
 );
 
+/** Ephemeral typing — not stored. Body: { isTyping: boolean } */
+router.post(
+  '/threads/:threadId/typing',
+  requireAuth,
+  validate(z.object({ isTyping: z.boolean() })),
+  asyncHandler(async (req, res) => {
+    const result = await chat.signalTyping(req.params.threadId, req.user.id, req.body.isTyping);
+    res.json(result);
+  })
+);
+
 module.exports = router;

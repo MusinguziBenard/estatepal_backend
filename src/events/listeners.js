@@ -470,11 +470,19 @@ function registerListeners() {
 
   // ── Chat ──
   on(EVENTS.CHAT_MESSAGE, async (e) => {
-    if (!e.recipientId || !e.threadId) return;
-    broadcast(`user:${e.recipientId}`, 'chat:message', {
+    if (!e.threadId) return;
+    const payload = {
       threadId: e.threadId,
       listingId: e.listingId,
-    });
+      connectionId: e.connectionId,
+      senderId: e.senderId,
+    };
+    // Notify recipient room (and sender room for multi-device / list consistency)
+    if (e.recipientId) broadcast(`user:${e.recipientId}`, 'chat:message', payload);
+    if (e.senderId && e.senderId !== e.recipientId) {
+      broadcast(`user:${e.senderId}`, 'chat:updated', payload);
+    }
+    if (!e.recipientId) return;
     const tokens = await tokensForUsers([e.recipientId]);
     const preview = e.body ? String(e.body).slice(0, 60) : 'New message';
     await notify(tokens, {

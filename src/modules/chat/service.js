@@ -83,13 +83,12 @@ async function loadProfiles(ids) {
   return map;
 }
 
-function mapThread(row, listingTitle, viewerId, profiles) {
+function mapThread(row, listingTitle, viewerId, profiles, extras = {}) {
   const buyer = profiles?.[row.buyer_id] || { id: row.buyer_id };
   const seller = profiles?.[row.seller_id] || { id: row.seller_id };
   return {
     buyer,
     seller,
-    // The other participant, from the viewer's point of view (what the chat UI shows)
     other: viewerId ? (row.buyer_id === viewerId ? seller : buyer) : undefined,
     id: row.id,
     listingId: row.listing_id,
@@ -101,6 +100,9 @@ function mapThread(row, listingTitle, viewerId, profiles) {
     lastMessageAt: row.last_message_at,
     listingTitle: listingTitle || null,
     createdAt: row.created_at,
+    unreadCount: extras.unreadCount ?? 0,
+    lastMessagePreview: extras.lastMessagePreview ?? null,
+    lastMessageSenderId: extras.lastMessageSenderId ?? null,
   };
 }
 
@@ -111,6 +113,8 @@ function mapMessage(row) {
     senderId: row.sender_id,
     body: row.body,
     readAt: row.read_at,
+    deliveredAt: row.delivered_at || null,
+    isAutomated: !!row.is_automated,
     createdAt: row.created_at,
   };
 }
@@ -130,7 +134,42 @@ async function listThreads(userId) {
     for (const l of listings || []) titles[l.id] = l.title;
   }
   const profiles = await loadProfiles(rows.flatMap((t) => [t.buyer_id, t.seller_id]));
-  return rows.map((t) => mapThread(t, titles[t.listing_id], userId, profiles));
+
+  const threadIds = rows.map((t) => t.id);
+  const unreadByThread = {};
+  const lastByThread = {};
+  if (threadIds.length) {
+    const { data: msgs } = await supabase
+      .from('chat_messages')
+      .select('id, thread_id, sender_id, body, read_at, created_at, is_automated')
+      .in('thread_id', threadIds)
+      .order('created_at', { ascending: false });
+    for (const m of msgs || []) {
+      if (!lastByThread[m.thread_id]) lastByThread[m.thread_id] = m;
+      if (m.sender_id !== userId && !m.read_at) {
+        unreadByThread[m.thread_id] = (unreadByThread[m.thread_id] || 0) + 1;
+      }
+    }
+  }
+
+  const mapped = rows.map((t) => {
+    const last = lastByThread[t.id];
+    return mapThread(t, titles[t.listing_id], userId, profiles, {
+      unreadCount: unreadByThread[t.id] || 0,
+      lastMessagePreview: last ? String(last.body || '').slice(0, 120) : null,
+      lastMessageSenderId: last ? last.sender_id : null,
+    });
+  });
+
+  mapped.sort((a, b) => {
+    const au = a.unreadCount > 0 ? 1 : 0;
+    const bu = b.unreadCount > 0 ? 1 : 0;
+    if (au !== bu) return bu - au;
+    const at = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
+    const bt = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
+    return bt - at;
+  });
+  return mapped;
 }
 
 async function getMessages(threadId, userId, { cursor, limit = 50 } = {}) {
@@ -251,10 +290,133 @@ async function openByConnection(connectionId, userId) {
   return ensureThread(connectionId, userId);
 }
 
+
+/**
+ * Ensure thread for unlocked connection + automated opener visible to both parties.
+ * Idempotent: unique connection_id + only inserts opener when thread has zero messages.
+ * Notifies BOTH buyer and seller (push + realtime).
+ */
+async function ensureThreadWithOpener({
+  connectionId,
+  listingId,
+  buyerId,
+  sellerId,
+  listingTitle,
+  buyerName,
+  sellerName,
+  expiresAt,
+}) {
+  if (!connectionId || !listingId || !buyerId || !sellerId) return null;
+
+  let { data: thread } = await supabase
+    .from('chat_threads')
+    .select('*')
+    .eq('connection_id', connectionId)
+    .maybeSingle();
+
+  if (!thread) {
+    const { data: created, error } = await supabase
+      .from('chat_threads')
+      .insert({
+        listing_id: listingId,
+        connection_id: connectionId,
+        buyer_id: buyerId,
+        seller_id: sellerId,
+        expires_at: expiresAt || null,
+      })
+      .select('*')
+      .single();
+    if (error) {
+      const again = await supabase
+        .from('chat_threads')
+        .select('*')
+        .eq('connection_id', connectionId)
+        .maybeSingle();
+      thread = again.data;
+      if (!thread) throw error;
+    } else {
+      thread = created;
+    }
+  } else if (expiresAt) {
+    await supabase
+      .from('chat_threads')
+      .update({ expires_at: expiresAt, closed_at: null, closed_reason: null })
+      .eq('id', thread.id);
+  }
+
+  const { count } = await supabase
+    .from('chat_messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('thread_id', thread.id);
+
+  if ((count || 0) > 0) return thread;
+
+  const title = listingTitle || 'this listing';
+  const bName = buyerName || 'Buyer';
+  const sName = sellerName || 'Seller';
+  // One message in the shared thread (both see it). From seller so it sits naturally in the convo.
+  const body =
+    `Connection approved for "${title}". ` +
+    `${bName} and ${sName}, you can chat here about availability, viewing, or making an offer. ` +
+    `Quick replies: "Is it still available?" · "I'd like to make an offer" · "When can we talk?"`;
+
+  const { data: msg, error: msgErr } = await supabase
+    .from('chat_messages')
+    .insert({
+      thread_id: thread.id,
+      sender_id: sellerId,
+      body,
+      is_automated: true,
+    })
+    .select('*')
+    .single();
+  if (msgErr) {
+    console.warn('[chat] opener insert failed', msgErr.message);
+    return thread;
+  }
+
+  await supabase
+    .from('chat_threads')
+    .update({ last_message_at: msg.created_at })
+    .eq('id', thread.id);
+
+  // Notify BOTH parties so each sees the deal chat immediately
+  const notifyPayload = {
+    threadId: thread.id,
+    listingId,
+    connectionId,
+    senderId: sellerId,
+    senderName: 'Deals',
+    body,
+  };
+  emit(EVENTS.CHAT_MESSAGE, { ...notifyPayload, recipientId: buyerId });
+  emit(EVENTS.CHAT_MESSAGE, { ...notifyPayload, recipientId: sellerId });
+
+  return thread;
+}
+
+/** Ephemeral typing signal — never stored. */
+async function signalTyping(threadId, userId, isTyping) {
+  const { data: thread } = await supabase.from('chat_threads').select('*').eq('id', threadId).maybeSingle();
+  if (!thread) throw notFound('Thread not found');
+  if (thread.buyer_id !== userId && thread.seller_id !== userId) throw forbidden('Not a participant');
+  if (thread.closed_at) return { ok: true };
+  const recipientId = thread.buyer_id === userId ? thread.seller_id : thread.buyer_id;
+  emit(EVENTS.CHAT_TYPING, {
+    threadId,
+    userId,
+    recipientId,
+    isTyping: !!isTyping,
+  });
+  return { ok: true };
+}
+
 module.exports = {
   ensureThread,
+  ensureThreadWithOpener,
   listThreads,
   getMessages,
   sendMessage,
   openByConnection,
+  signalTyping,
 };
